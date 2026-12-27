@@ -1,5 +1,6 @@
 """Native Agent lifecycle. Also embedded in panel-generated standalone scripts."""
 import argparse
+import errno
 import grp
 import ipaddress
 import json
@@ -7,13 +8,14 @@ import os
 import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 NAME = "easytier-agent"
-DEFAULT = Path("/opt") / NAME
+DEFAULT = Path("/opt/easytier-agent")
 UNIT = Path("/etc/systemd/system/easytier-agent.service")
 OLD_ENV = Path("/etc/easytier-agent/agent.env")
 OLD_DATA = Path("/var/lib/easytier-agent")
@@ -169,11 +171,15 @@ def install(root, marker, unit, legacy, stage):
         require(not (root/"config").exists() and not (root/"state").exists(), "新旧状态目录冲突")
     if unit:
         run("systemctl","stop",UNIT.name)
-    for parent in reversed(root.parents):
-        if not parent.exists():
-            parent.mkdir()
-            parent.chmod(0o755)
-    root.mkdir(mode=0o755,exist_ok=True)
+    if not root.parent.exists():
+        root.parent.mkdir()
+        root.parent.chmod(0o755)
+    for path in (root.parent, root):
+        if path == root and not path.exists():
+            path.mkdir()
+        info = path.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid(),
+                f"节点目录已变更：{path}")
     root.chmod(0o755)
     if not service_account():
         run("useradd","--system","--user-group","--no-create-home","--home-dir",str(root),
@@ -236,6 +242,58 @@ XDG_STATE_HOME={root}/state
     print("卸载命令：sudo bash",root/"uninstall.sh")
 
 
+def root_group_only(path, info):
+    # With an extended access ACL, the group bits may represent an ACL mask.
+    if info.st_gid != 0:
+        return False
+    try:
+        os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
+            raise
+    else:
+        return False
+    return (not any(member != "root" for member in grp.getgrgid(0).gr_mem)
+            and not any(u.pw_uid and u.pw_gid == 0 for u in pwd.getpwall()))
+
+
+def check_node_path(root, installing):
+    for path in (*reversed(root.parents), root):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        mode = stat.S_IMODE(info.st_mode)
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0,
+                f"节点路径 {path} 必须是 root 所有的真实目录，当前 uid={info.st_uid}，权限 {mode:04o}")
+        if not mode & 0o022:
+            continue
+        # A sticky parent protects the root-owned child against rename/removal.
+        # Never change permissions on /, /opt, or a previous custom parent.
+        if path != root and mode & stat.S_ISVTX:
+            continue
+        if not mode & 0o002 and root_group_only(path, info):
+            continue
+        if path == root and installing and not any(path.iterdir()):
+            # Only tighten the empty, designated node directory, then recheck.
+            path.chmod(0o755)
+            require(not any(path.iterdir()), f"{path} 内容已变动，停止安装")
+            continue
+        raise SystemExit(f"目录 {path} 权限 {mode:04o}（uid={info.st_uid}, gid={info.st_gid}），"
+                         "其他用户可替换节点文件，请检查该目录的写入权限。未修改父目录。")
+
+
+def node_directory(args, unit):
+    if args.operation == "install":
+        require(args.dir is None or args.dir == DEFAULT,
+                f"节点固定安装到 {DEFAULT}，请移除 --dir 参数")
+        if unit and unit[0] != DEFAULT:
+            raise SystemExit(f"检测到旧节点位于 {unit[0]}，已保留原数据。请先备份并卸载旧节点。")
+        return DEFAULT
+    # Existing nodes installed at custom paths must remain removable.
+    return args.dir or (unit[0] if unit else DEFAULT)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("operation", choices=["install","uninstall"])
@@ -246,23 +304,21 @@ def main():
     os.umask(0o077)
     unit = managed_unit()
     legacy = bool(unit and unit[1])
-    root = args.dir or (unit[0] if unit else DEFAULT)
+    root = node_directory(args, unit)
     require(root.is_absolute() and root == root.resolve() and len(root.parts)>=3 and
             re.fullmatch(r"/[a-zA-Z0-9_./+-]+",str(root)) and root.parts[1] not in ("home","root","tmp","run","proc","dev","sys"),
             "请使用独立的绝对目录，例如 /opt/easytier-agent，不能包含软链接")
     require(not unit or unit[0]==root, "已登记的节点目录与目标不符")
-    for p in (root, *root.parents):
-        if p.exists():
-            require(p.is_dir() and p.stat().st_uid==0 and not p.stat().st_mode & 0o022, "请使用仅 root 可写的安装路径")
     for key in ("bin","state","config",".etcc-agent"):
         require(not (root/key).is_symlink(),"节点目录中存在异常链接")
     with open("/proc/self/mountinfo") as mounts:
         for line in mounts:
             mount = Path(line.split()[4])
-            require(root not in mount.parents and (not legacy or OLD_DATA not in mount.parents),
+            require(root != mount and root not in mount.parents and (not legacy or OLD_DATA not in mount.parents),
                     "节点目录下有其他挂载点，请先解除挂载")
-    marker_file = root/".etcc-agent"
     user = service_account()
+    check_node_path(root, args.operation == "install" and not unit and not user)
+    marker_file = root/".etcc-agent"
     marker = {"path":str(root),"format":1}
     if legacy:
         require(OLD_ENV.is_file() and not OLD_ENV.is_symlink() and not OLD_DATA.is_symlink()
