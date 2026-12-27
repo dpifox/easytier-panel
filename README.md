@@ -4,6 +4,8 @@ EasyTier Control Center 是一个用于管理 EasyTier 虚拟网络的 Web 面�
 
 面板和节点均采用 Linux 原生安装，默认开机自启。面板使用 SQLite 存储数据，无需 Docker 或独立数据库服务。
 
+![image](https://cdn.nodeimage.com/i/XG4FFmZPIK1iTum5J6YsMHGXFg8DG3vg.webp)
+
 ## 主要功能
 
 | 功能 | 支持的操作 |
