@@ -103,6 +103,8 @@ Owner 或 Admin 可在 **节点详情 → 流量配额** 设置整台节点的�
 
 面板升级前，请用原安装账号停止面板，将完整安装目录备份到其他位置。把新版解压到旧安装目录之外，再从新版目录执行以下命令。路径需与实际安装位置一致。
 
+$HOME/easytier-panel为安装路径
+
 ```bash
 bash scripts/upgrade.sh --dir "$HOME/easytier-panel"
 bash "$HOME/easytier-panel/status.sh"
