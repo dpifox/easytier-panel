@@ -1,0 +1,33 @@
+# Local panel and node installations
+/easytier-panel/
+/easytier-agent/
+/data/
+/state/
+/config/
+/caddy
+.etcc
+.etcc-agent
+.env
+.env.*
+*.env
+*.db
+*.db-*
+*.sqlite*
+*.log
+*.log.*
+*.pem
+*.key
+*.token
+
+# Generated files and local tools
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+dist/
+build/
+node_modules/
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
