@@ -1,6 +1,6 @@
 """Native Agent lifecycle. Also embedded in panel-generated standalone scripts."""
 import argparse
-import errno
+from contextlib import contextmanager
 import grp
 import ipaddress
 import json
@@ -8,7 +8,6 @@ import os
 import pwd
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -121,7 +120,9 @@ def verify_account(marker):
     return account
 
 
-def uninstall(root, marker, unit, legacy, yes):
+def uninstall(root, marker, unit, legacy, yes, home=None):
+    if home is None:
+        home = root
     link = startup_link()
     print("即将卸载节点并清空目录：",root, flush=True)
     if not yes:
@@ -130,7 +131,7 @@ def uninstall(root, marker, unit, legacy, yes):
             require(terminal.readline().strip()=="DELETE","已取消")
     if unit:
         run("systemctl","stop",UNIT.name)
-    cleanup_links((OLD_DATA if legacy else root) / "state")
+    cleanup_links((OLD_DATA if legacy else home) / "state")
     if unit:
         run("systemctl","disable",UNIT.name)
     # Also handle an interrupted removal with a dangling enablement link.
@@ -155,11 +156,15 @@ def uninstall(root, marker, unit, legacy, yes):
             OLD_ENV.parent.rmdir()
         if OLD_DATA.exists():
             shutil.rmtree(OLD_DATA)
+    same_directory(root, home)
     shutil.rmtree(root)
     print("节点已卸载，已删除",root)
 
 
-def install(root, marker, unit, legacy, stage):
+def install(root, marker, unit, legacy, stage, home=None):
+    if home is None:
+        with node_home(root, create=True, fresh=not unit and not legacy) as pinned:
+            return install(root, marker, unit, legacy, stage, pinned)
     source = stage / "unpack"
     if (source/NAME).is_dir():
         source /= NAME
@@ -168,54 +173,46 @@ def install(root, marker, unit, legacy, stage):
     require(re.fullmatch(r"https?://[a-zA-Z0-9.:\[\]-]+(?:/[\w./~-]*)?",base) and
             re.fullmatch(r"[a-zA-Z0-9_-]+",token), "面板地址或配对码格式不正确")
     if legacy:
-        require(not (root/"config").exists() and not (root/"state").exists(), "新旧状态目录冲突")
+        require(not (home/"config").exists() and not (home/"state").exists(), "新旧状态目录冲突")
     if unit:
         run("systemctl","stop",UNIT.name)
-    if not root.parent.exists():
-        root.parent.mkdir()
-        root.parent.chmod(0o755)
-    for path in (root.parent, root):
-        if path == root and not path.exists():
-            path.mkdir()
-        info = path.lstat()
-        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid(),
-                f"节点目录已变更：{path}")
-    root.chmod(0o755)
+    same_directory(root, home)
+    home.chmod(0o755)
     if not service_account():
         run("useradd","--system","--user-group","--no-create-home","--home-dir",str(root),
             "--shell","/usr/sbin/nologin",NAME)
         user = service_account()
         marker.update(owned=True,uid=user.pw_uid,gid=user.pw_gid,home=user.pw_dir)
     user = verify_account(marker)
-    write(root/".etcc-agent",json.dumps(marker))
+    write(home/".etcc-agent",json.dumps(marker))
     if legacy:
         for name in ("config","state"):
             if (OLD_DATA/name).is_dir():
-                shutil.move(str(OLD_DATA/name),str(root/name))
+                shutil.move(str(OLD_DATA/name),str(home/name))
         OLD_ENV.unlink()
         for empty in (OLD_DATA, OLD_ENV.parent):
             if empty.exists() and not any(empty.iterdir()):
                 empty.rmdir()
     for name in ("config","state"):
-        path = root/name
+        path = home/name
         path.mkdir(exist_ok=True)
         path.chmod(0o700)
         os.chown(path,user.pw_uid,user.pw_gid)
-    (root/"bin").mkdir(mode=0o755,exist_ok=True)
-    (root/"bin").chmod(0o755)
+    (home/"bin").mkdir(mode=0o755,exist_ok=True)
+    (home/"bin").chmod(0o755)
     for binary in ("easytier-core","easytier-cli"):
         src = source/"bin"/binary
         if src.is_file():
-            write(root/"bin"/binary,src.read_bytes(),0o755)
-        elif not (root/"bin"/binary).exists():
+            write(home/"bin"/binary,src.read_bytes(),0o755)
+        elif not (home/"bin"/binary).exists():
             print("安装包未提供",binary,"，请补充对应版本")
-    python = root/"python3"
+    python = home/"python3"
     python.unlink(missing_ok=True)
     python.symlink_to(sys.executable)
-    write(root/"agent.py",(source/"agent.py").read_bytes(),0o644)
-    write(root/"bin"/NAME,f'#!/bin/sh\nexec "{python}" -I -B "{root}/agent.py" "$@"\n',0o755)
-    write(root/"uninstall.sh",(stage/"uninstall.sh").read_bytes(),0o700)
-    write(root/"agent.env",f"""ET_PANEL_URL={base}
+    write(home/"agent.py",(source/"agent.py").read_bytes(),0o644)
+    write(home/"bin"/NAME,f'#!/bin/sh\nexec "{root}/python3" -I -B "{root}/agent.py" "$@"\n',0o755)
+    write(home/"uninstall.sh",(stage/"uninstall.sh").read_bytes(),0o700)
+    write(home/"agent.env",f"""ET_PANEL_URL={base}
 ET_PANEL_PAIRING_CODE={token}
 ET_AGENT_STATE_DIR={root}/state
 ET_AGENT_CONFIG_DIR={root}/config
@@ -231,7 +228,8 @@ XDG_DATA_HOME={root}/state
 XDG_STATE_HOME={root}/state
 """)
     service = (stage/"agent.service").read_text().replace("@DIR@",str(root))
-    write(root/UNIT.name,service,0o644)
+    write(home/UNIT.name,service,0o644)
+    same_directory(root, home)
     write(UNIT,service,0o644)
     run("systemctl","daemon-reload")
     run("systemctl","enable","--now",UNIT.name)
@@ -242,45 +240,31 @@ XDG_STATE_HOME={root}/state
     print("卸载命令：sudo bash",root/"uninstall.sh")
 
 
-def root_group_only(path, info):
-    # With an extended access ACL, the group bits may represent an ACL mask.
-    if info.st_gid != 0:
-        return False
+def same_directory(root, home):
+    require(os.path.samestat(root.lstat(), home.stat()), f"节点目录已变更：{root}")
+
+
+@contextmanager
+def node_home(root, *, create, fresh):
+    # Only manage the node directory. Pin it while writing so a rename cannot
+    # redirect installation into a different directory through the parent.
+    if create:
+        root.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
-    except OSError as exc:
-        if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
-            raise
-    else:
-        return False
-    return (not any(member != "root" for member in grp.getgrgid(0).gr_mem)
-            and not any(u.pw_uid and u.pw_gid == 0 for u in pwd.getpwall()))
-
-
-def check_node_path(root, installing):
-    for path in (*reversed(root.parents), root):
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            continue
-        mode = stat.S_IMODE(info.st_mode)
-        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0,
-                f"节点路径 {path} 必须是 root 所有的真实目录，当前 uid={info.st_uid}，权限 {mode:04o}")
-        if not mode & 0o022:
-            continue
-        # A sticky parent protects the root-owned child against rename/removal.
-        # Never change permissions on /, /opt, or a previous custom parent.
-        if path != root and mode & stat.S_ISVTX:
-            continue
-        if not mode & 0o002 and root_group_only(path, info):
-            continue
-        if path == root and installing and not any(path.iterdir()):
-            # Only tighten the empty, designated node directory, then recheck.
-            path.chmod(0o755)
-            require(not any(path.iterdir()), f"{path} 内容已变动，停止安装")
-            continue
-        raise SystemExit(f"目录 {path} 权限 {mode:04o}（uid={info.st_uid}, gid={info.st_gid}），"
-                         "其他用户可替换节点文件，请检查该目录的写入权限。未修改父目录。")
+        home = Path(f"/proc/self/fd/{fd}")
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            require(fresh and not os.listdir(fd), f"已存在的节点目录 {root} 归属或权限异常，已保留原文件")
+            os.fchown(fd, os.geteuid(), os.getegid())
+            os.fchmod(fd, 0o700)
+            require(not os.listdir(fd), f"节点目录内容已变更：{root}")
+        same_directory(root, home)
+        for key in ("bin","state","config",".etcc-agent"):
+            require(not (home/key).is_symlink(),"节点目录中存在异常链接")
+        yield home
+    finally:
+        os.close(fd)
 
 
 def node_directory(args, unit):
@@ -309,33 +293,33 @@ def main():
             re.fullmatch(r"/[a-zA-Z0-9_./+-]+",str(root)) and root.parts[1] not in ("home","root","tmp","run","proc","dev","sys"),
             "请使用独立的绝对目录，例如 /opt/easytier-agent，不能包含软链接")
     require(not unit or unit[0]==root, "已登记的节点目录与目标不符")
-    for key in ("bin","state","config",".etcc-agent"):
-        require(not (root/key).is_symlink(),"节点目录中存在异常链接")
     with open("/proc/self/mountinfo") as mounts:
         for line in mounts:
             mount = Path(line.split()[4])
             require(root != mount and root not in mount.parents and (not legacy or OLD_DATA not in mount.parents),
                     "节点目录下有其他挂载点，请先解除挂载")
     user = service_account()
-    check_node_path(root, args.operation == "install" and not unit and not user)
-    marker_file = root/".etcc-agent"
-    marker = {"path":str(root),"format":1}
-    if legacy:
-        require(OLD_ENV.is_file() and not OLD_ENV.is_symlink() and not OLD_DATA.is_symlink()
-                and (root/"agent.py").is_file() and user and user.pw_dir==str(OLD_DATA),"无法确认旧版安装归属")
-        require(not any((OLD_DATA/x).is_symlink() for x in ("state","config")), "旧版目录异常")
-        marker.update(uid=user.pw_uid,gid=user.pw_gid,home=user.pw_dir,owned=True)
-    elif marker_file.is_file():
-        marker = json.loads(marker_file.read_text())
-        require(marker.get("format")==1 and marker.get("path")==str(root),"安装记录与路径不符")
-    else:
-        require(args.operation=="install" and not unit and not user and (not root.exists() or not any(root.iterdir())),
-                "未找到本程序的安装记录，或目录、账号已被占用")
-    verify_account(marker)
-    if args.operation=="uninstall":
-        uninstall(root,marker,unit,legacy,args.yes)
-    else:
-        install(root,marker,unit,legacy,Path(os.environ["ET_STAGE"]))
+    installing = args.operation == "install"
+    fresh = installing and not unit and not user
+    with node_home(root, create=fresh, fresh=fresh) as home:
+        marker_file = home/".etcc-agent"
+        marker = {"path":str(root),"format":1}
+        if legacy:
+            require(OLD_ENV.is_file() and not OLD_ENV.is_symlink() and not OLD_DATA.is_symlink()
+                    and (home/"agent.py").is_file() and user and user.pw_dir==str(OLD_DATA),"无法确认旧版安装归属")
+            require(not any((OLD_DATA/x).is_symlink() for x in ("state","config")), "旧版目录异常")
+            marker.update(uid=user.pw_uid,gid=user.pw_gid,home=user.pw_dir,owned=True)
+        elif marker_file.is_file():
+            marker = json.loads(marker_file.read_text())
+            require(marker.get("format")==1 and marker.get("path")==str(root),"安装记录与路径不符")
+        else:
+            require(args.operation=="install" and not unit and not user and (not any(home.iterdir())),
+                    "未找到本程序的安装记录，或目录、账号已被占用")
+        verify_account(marker)
+        if args.operation=="uninstall":
+            uninstall(root,marker,unit,legacy,args.yes,home)
+        else:
+            install(root,marker,unit,legacy,Path(os.environ["ET_STAGE"]),home)
 
 
 if __name__ == "__main__":
