@@ -12,6 +12,7 @@ trap 'rm -rf "$STAGE"' EXIT
 PKG="$STAGE/easytier-agent"
 mkdir -p "$PKG/bin" "$PKG/systemd"
 cp "$ROOT/agent/agent.py" "$PKG/agent.py"
+cp "$ROOT/agent/ws.zip" "$PKG/ws.zip"
 cat > "$PKG/bin/easytier-agent" <<'WRAPPER'
 #!/usr/bin/env bash
 dir="$(cd "$(dirname "$0")/.." && pwd)"

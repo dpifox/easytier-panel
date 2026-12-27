@@ -54,6 +54,16 @@ with tempfile.TemporaryDirectory() as tmp:
     env=dict(os.environ,PATH=str(tools)+":"+os.environ["PATH"],UNEXPECTED_COMMAND=str(work/"unexpected"))
     sentinel=work/"unrelated"
     sentinel.write_text("keep")
+    work.chmod(0o751)
+    def ownership(p):
+        st=p.stat()
+        return st.st_uid,st.st_gid,st.st_mode,st.st_ino
+    before=ownership(work),ownership(sentinel)
+    def unchanged():
+        assert before==(ownership(work),ownership(sentinel)) and sentinel.read_text()=="keep"
+    env.update(DATABASE_PATH=str(work/"outside.db"),BACKUP_DIR=str(work/"outside-backup"),
+               AGENT_PACKAGES_DIR=str(work/"outside-pkgs"),XDG_CACHE_HOME=str(work/"outside-cache"))
+
     run(ROOT/"uninstall.sh","--yes",ok=False)
     run(ROOT/"install.sh","--dir",work,ok=False)
     run(ROOT/"install.sh",answer="short",ok=False)
@@ -62,7 +72,12 @@ with tempfile.TemporaryDirectory() as tmp:
     port=free_port()
     url=f"http://127.0.0.1:{port}"
     output=run(ROOT/"install.sh","--manual",str(port),url)
+    unchanged()
     assert str(folder) in output and PASSWORD not in output
+    assert (folder/"data/data.db").is_file() and (folder/"data/packages/agent").is_dir()
+    subprocess.run(["/usr/bin/python3","-I","-B",folder/"scripts/backup-db.py"],env=env,cwd=work,check=True)
+    assert list((folder/"data/backups").glob("data-*.db")) and not list(work.glob("outside*"))
+
     assert (folder/"config.env").resolve()==folder/"data/config.env"
     assert (folder/"data/config.env").stat().st_mode & 0o777==0o600
     assert PASSWORD not in (folder/"config.env").read_text()
@@ -98,6 +113,8 @@ with tempfile.TemporaryDirectory() as tmp:
     run(folder/"start.sh")
     cfg=(folder/"config.env").read_text()
     run(ROOT/"scripts/upgrade.sh","--dir",folder)
+    unchanged()
+    assert not list(work.glob("outside*"))
     assert (folder/"config.env").read_text()==cfg
     assert api("/api/machines")[0]["id"]==mid and api("/api/networks")[0]["id"]==net
     backups=list((folder/"data/backups").glob("*.db"))
@@ -108,6 +125,14 @@ with tempfile.TemporaryDirectory() as tmp:
         con.close()
     assert not (work/"unexpected").exists()
     run(folder/"stop.sh")
+    nested=folder/"data/packages/agent/test-link"
+    nested.symlink_to(work,target_is_directory=True)
+    run(folder/"start.sh",ok=False)
+    nested.unlink()
+    os.link(sentinel,nested)
+    run(ROOT/"scripts/upgrade.sh","--dir",folder,ok=False)
+    nested.unlink()
+    unchanged()
     # Rehearse old Docker marker migration with a mock CLI, while keeping real SQLite data.
     instance="a"*24
     (folder/".etcc").write_text(f"etcc-docker-v1 {folder}\n1\n{instance}\n")
@@ -144,12 +169,15 @@ else:sys.exit(1)
     run(folder/"uninstall.sh",answer="DELETE")
     assert offline(url) and not folder.exists() and sentinel.read_text()=="keep"
 
+    unchanged()
     # Substitute a local foreground proxy process to confirm direct deletion closes both processes.
     proxy=work/"proxy"
     proxy.write_text("""#!/usr/bin/env python3
 import os,signal,time,sys
 from pathlib import Path
-assert Path.cwd().samefile(Path(os.environ['HOME']))
+for key in ("HOME","TMPDIR","XDG_DATA_HOME","XDG_STATE_HOME","XDG_CACHE_HOME","XDG_CONFIG_HOME"):
+    assert Path.cwd().samefile(Path(os.environ[key]))
+assert Path.cwd().parts[-2:]==("data","caddy")
 print("proxy started", flush=True)
 signal.signal(signal.SIGTERM,lambda *args:sys.exit(0))
 try:
@@ -181,4 +209,6 @@ finally:print("proxy stopped", flush=True)
     time.sleep(.5)
     assert not folder.exists() and sentinel.read_text()=="keep"
     assert not (work/"unexpected").exists()
+    unchanged()
+    assert not list(work.glob("outside*"))
     print("NATIVE PANEL INSTALL, AUTH, REAL RESTART, BACKUP, UPGRADE, MIGRATION, PURGE AND DIRECT DELETION PASSED")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""EasyTier Control Center - dependency-free Python runtime."""
+"""EasyTier Control Center. Includes a vendored WebSocket transport."""
 from __future__ import annotations
 
 import sys
@@ -7,6 +7,8 @@ import base64
 import os
 import subprocess
 import policy
+import transport
+from contextlib import closing
 import access
 import networks as managed
 import datetime as dt
@@ -39,7 +41,7 @@ if os.environ.get("ET_CONFIG"):
         if key in access.KEYS or key=="JWT_SECRET":
             os.environ[key]=value
 
-APP_VERSION = "0.13.0"
+APP_VERSION = "1.0.2"
 NATIVE = os.getenv("ET_NATIVE")=="1"
 STOP = threading.Event()
 ROOT = Path(__file__).resolve().parent
@@ -283,6 +285,12 @@ def init_db() -> None:
     CREATE INDEX IF NOT EXISTS idx_links_team ON network_links(team_id,created_at);
     """
     con.executescript(schema)
+    con.executescript("""CREATE TRIGGER IF NOT EXISTS block_busy_node BEFORE INSERT ON agent_commands
+      WHEN EXISTS (SELECT 1 FROM agent_commands WHERE machine_id=NEW.machine_id AND command_type='uninstall' AND status IN ('running','pending'))
+      BEGIN SELECT RAISE(ABORT,'节点正在卸载'); END;""")
+    con.executescript("""CREATE TRIGGER IF NOT EXISTS block_upgrading_node BEFORE INSERT ON agent_commands
+      WHEN EXISTS (SELECT 1 FROM agent_commands WHERE machine_id=NEW.machine_id AND command_type='upgrade_agent' AND status IN ('pending','running'))
+      BEGIN SELECT RAISE(ABORT,'节点正在升级，请稍后重试'); END;""")
     policy.migrate(con)
     RUNTIME.limit = policy.settings(con)["managed_mb"] * policy.MIB
     # Backward-compatible schema upgrades for databases created by v0.6.0.
@@ -290,7 +298,8 @@ def init_db() -> None:
         "networks":{"default_peers":"TEXT NOT NULL DEFAULT '[]'","cidr":"TEXT NOT NULL DEFAULT ''","network_secret":"TEXT NOT NULL DEFAULT ''"},
         "node_instances":{"reserved_ip":"TEXT NOT NULL DEFAULT ''","bound":"INTEGER NOT NULL DEFAULT 1"},
         "users": {"token_version": "INTEGER NOT NULL DEFAULT 0"},
-        "machines": {"notes":"TEXT NOT NULL DEFAULT ''", "cli_version": "TEXT NOT NULL DEFAULT ''"},
+        "agent_commands":{"claim_key":"TEXT"},
+        "machines": {"can_upgrade":"INTEGER NOT NULL DEFAULT 0","transport":"TEXT NOT NULL DEFAULT ''","can_retire":"INTEGER NOT NULL DEFAULT 0","notes":"TEXT NOT NULL DEFAULT ''", "cli_version": "TEXT NOT NULL DEFAULT ''"},
         "agent_packages": {
             "has_core": "INTEGER NOT NULL DEFAULT 0",
             "has_cli": "INTEGER NOT NULL DEFAULT 0",
@@ -510,6 +519,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if status==200 and self.path=="/api/machines":
+            # Existing dashboard refresh also picks up a panel upgraded in another tab.
+            self.send_header("X-ETCC-Version", APP_VERSION)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         self.security_headers()
@@ -615,6 +627,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
         method = self.command
         try:
+            if path=="/agent/v1/ws" and method=="GET":
+                with closing(db_connect()) as db:
+                    machine=self.agent_machine(db)
+                    if transport.config(db,machine['team_id'])['mode']!='auto':
+                        raise ApiError(409,"Polling only")
+                transport.serve(self,db_connect,machine,STOP,ApiError)
+                return
             if method == "GET" and path == "/uninstall.sh":
                 self.send_bytes(200, agent_uninstaller().encode(), "text/x-shellscript; charset=utf-8", "uninstall-agent.sh")
                 return
@@ -648,6 +667,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.api_bootstrap(con); return
                 if method == "POST" and path == "/api/auth/login":
                     self.api_login(con); return
+                if path=="/agent/v1/retire" and method=="POST":
+                    self.receipt(con);return
+                if path=="/install.ps1" and method=="GET":
+                    self.windows_script(con,query); return
                 if method == "GET" and path == "/install.sh":
                     self.install_script(con, query); return
                 if method == "GET" and path == "/agent/v1/install/package":
@@ -693,6 +716,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 m = re.fullmatch(r"/api/network-links/([^/]+)", path)
                 if m and method == "DELETE":
                     self.api_delete_network_link(con, user_id, m.group(1)); return
+                if path=="/api/system/communication":
+                    self.communication(con,user_id,method);return
+                match=re.fullmatch(r"/api/machines/([^/]+)(/uninstall)?",path)
+                if match and ((not match[2] and method=="DELETE") or (match[2] and method=="POST")):
+                    self.retire(con,user_id,match[1],method=="DELETE");return
                 if path == "/api/machines":
                     self.api_machines(con, user_id, method); return
                 if path == "/api/users":
@@ -883,11 +911,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def api_machines(self, con: sqlite3.Connection, user_id: str, method: str) -> None:
         team_id = self.require_team_role(con,user_id,ROLES)
         if method == "GET":
-            rows = con.execute("""SELECT id,name,notes,hostname,os,created_at,
+            rows = con.execute("""SELECT id,name,notes,hostname,os,created_at,transport,can_retire,can_upgrade,
+              (SELECT status FROM agent_commands c WHERE c.machine_id=machines.id AND c.command_type='upgrade_agent' AND status IN ('pending','running') LIMIT 1) AS upgrading,
+              (SELECT status FROM agent_commands c WHERE c.machine_id=machines.id AND c.command_type='uninstall' AND status IN ('pending','running') LIMIT 1) AS retiring,
               CASE WHEN agent_token_hash IS NULL THEN 'unpaired'
                    WHEN last_seen_at IS NULL THEN 'paired'
-                   WHEN julianday('now')-julianday(last_seen_at) < 60.0/86400 THEN 'online' ELSE 'offline' END AS agent_status,
-              last_seen_at,agent_version,core_version,cli_version,core_running FROM machines WHERE team_id=? ORDER BY created_at DESC,rowid DESC""", (team_id,)).fetchall()
+                   WHEN julianday('now')-julianday(last_seen_at) < ?/86400.0 THEN 'online' ELSE 'offline' END AS agent_status,
+              last_seen_at,agent_version,core_version,cli_version,core_running FROM machines WHERE team_id=? ORDER BY created_at DESC,rowid DESC""", (transport.config(con,team_id)["offline"],team_id)).fetchall()
             self.send_json(200,[dict(r) for r in rows]); return
         if method == "POST":
             self.require_team_role(con,user_id,("owner","admin","operator"))
@@ -1084,7 +1114,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if shared:
             raise ApiError(409,"暂不允许同一网关实例同时参与多个已应用的互通方案")
         machine = con.execute("SELECT * FROM machines WHERE id=?",(inst_a["machine_id"],)).fetchone()
-        if not machine or machine["agent_status"] != "online" or not machine["core_running"] or not machine["last_seen_at"] or (dt.datetime.now(dt.timezone.utc)-dt.datetime.fromisoformat(machine["last_seen_at"])).total_seconds() >= 60:
+        if not machine or machine["agent_status"] != "online" or not machine["core_running"] or not machine["last_seen_at"] or (dt.datetime.now(dt.timezone.utc)-dt.datetime.fromisoformat(machine["last_seen_at"])).total_seconds() >= transport.config(con,link["team_id"])["offline"]:
             raise ApiError(409,"双网关主机必须在线，且 EasyTier Core 正在运行")
         if not str(machine["os"] or "").lower().startswith("linux"):
             raise ApiError(400,"自动互通仅支持 Linux 网关主机")
@@ -1406,11 +1436,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
         code = secrets.token_urlsafe(32)
         expires = (dt.datetime.now(dt.timezone.utc)+dt.timedelta(minutes=15)).isoformat(timespec="seconds")
         with con:
+            con.execute("BEGIN IMMEDIATE")
+            expire_lifecycle_commands(con,machine_id)
+            if con.execute("SELECT 1 FROM agent_commands WHERE machine_id=? AND command_type IN ('uninstall','upgrade_agent') AND status IN ('pending','running')",(machine_id,)).fetchone():
+                raise ApiError(409,"卸载或升级处理中，无法生成配对码")
             con.execute("UPDATE machines SET pairing_code_hash=?,pairing_expires_at=? WHERE id=?",(hashlib.sha256(code.encode()).hexdigest(),expires,machine_id))
             audit(con,machine["team_id"],user_id,"create_install_link","machine",machine_id)
         install_url = f"{PUBLIC_BASE_URL}/install.sh?token={urllib.parse.quote(code)}"
         command = f"curl -fsSL {sh_quote(install_url)} | sudo bash"
-        self.send_json(200,{"install_url":install_url,"install_command":command,"expires_in_seconds":900,"uninstall_url":PUBLIC_BASE_URL+"/uninstall.sh"})
+        win_url=install_url.replace('/install.sh?', '/install.ps1?')
+        ps="& ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing -Uri '"+win_url.replace("'","''")+"')))"
+        self.send_json(200,{"windows_command":ps,"install_url":install_url,"install_command":command,"expires_in_seconds":900,"uninstall_url":PUBLIC_BASE_URL+"/uninstall.sh"})
+
+    def windows_script(self,con,query):
+        token=(query.get('token') or [''])[0]
+        match=con.execute("SELECT id FROM machines WHERE pairing_code_hash=? AND julianday(pairing_expires_at)>julianday('now')",
+                          (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
+        if not match:
+            raise ApiError(401,"安装链接已过期或已失效")
+        target_id=match[0]
+        agent=ROOT.parent/'agent'
+        files={name:base64.b64encode((agent/name).read_bytes()).decode() for name in ('agent.py','ws.zip','windows.py')}
+        script=(ROOT.parent/'scripts/install-windows.ps1').read_text()
+        script=script.replace('@BUNDLE@',base64.b64encode(json.dumps(dict(files=files,base=PUBLIC_BASE_URL,code=token,id=target_id)).encode()).decode())
+        self.send_bytes(200,script.encode(),'text/plain; charset=utf-8')
 
     def install_script(self, con: sqlite3.Connection, query: dict[str,list[str]]) -> None:
         token = (query.get("token") or [""])[0]
@@ -1426,12 +1475,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 set -euo pipefail
 umask 077
 command -v curl >/dev/null 2>&1 || {{ echo "curl is required" >&2; exit 1; }}
-command -v sha256sum >/dev/null 2>&1 || {{ echo "sha256sum is required" >&2; exit 1; }}
-command -v tar >/dev/null 2>&1 || {{ echo "tar is required" >&2; exit 1; }}
 if [[ "$(id -u)" -ne 0 ]]; then echo "Run this installer with sudo: curl ... | sudo bash" >&2; exit 5; fi
 PYTHON=
 for candidate in /usr/bin/python3 /usr/local/bin/python3; do
-  if [[ -x "$candidate" ]] && "$candidate" -I -c 'import tomllib' 2>/dev/null; then
+  if [[ -x "$candidate" ]] && "$candidate" -I -B -c 'import tomllib' 2>/dev/null; then
     case "$(readlink -f "$candidate")" in /home/*|/root/*|/run/user/*) continue ;; esac
     PYTHON="$candidate"
     break
@@ -1453,18 +1500,18 @@ case "$TARGET" in
             script += f"  {sh_quote(target)}) PACKAGE_SHA={sh_quote(meta['sha'])} ;;\n"
         script += '''  *) echo "No Agent package for $TARGET. Upload the matching package first." >&2; exit 3 ;;
 esac
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
-curl -fL --retry 3 "$BASE/agent/v1/install/package?target=$TARGET&sha256=$PACKAGE_SHA&token=$TOKEN" -o "$TMP/agent.tar.gz"
-echo "$PACKAGE_SHA  $TMP/agent.tar.gz" | sha256sum -c -
-mkdir -p "$TMP/unpack"
-tar -xzf "$TMP/agent.tar.gz" -C "$TMP/unpack"
+export ET_INSTALL_BASE="$BASE" ET_INSTALL_TOKEN="$TOKEN"
+export ET_INSTALL_TARGET="$TARGET" ET_INSTALL_SHA="$PACKAGE_SHA"
 '''
-        script += "cat > \"$TMP/uninstall.sh\" <<'ETCC_UNINSTALL'\n" + agent_uninstaller() + "ETCC_UNINSTALL\n"
-        script += "cat > \"$TMP/agent.service\" <<'ETCC_UNIT'\n" + (ROOT.parent/"deploy/systemd/easytier-agent.service").read_text() + "ETCC_UNIT\n"
-        script += '''export ET_STAGE="$TMP" ET_INSTALL_BASE="$BASE" ET_INSTALL_TOKEN="$TOKEN"
-"$PYTHON" -I -B - install "$@" <<'ETCC_PYTHON'
-''' + (ROOT.parent/"scripts/node.py").read_text() + "ETCC_PYTHON\n"
+        script += "export ET_INSTALL_ID="+sh_quote(machine["id"])+"\n"
+        root=ROOT.parent
+        files={"node.py":(root/"scripts/node.py").read_bytes(),
+               "agent.service":(root/"deploy/systemd/easytier-agent.service").read_bytes(),
+               "uninstall.sh":agent_uninstaller().encode(),
+               "agent.py":(root/"agent/agent.py").read_bytes(),"ws.zip":(root/"agent/ws.zip").read_bytes()}
+        assets={name:base64.b64encode(value).decode() for name,value in files.items()}
+        script += '''exec "$PYTHON" -I -B - install "$@" <<'ETCC_PYTHON'
+INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ETCC_PYTHON\n"
         self.send_bytes(200,script.encode(),"text/x-shellscript; charset=utf-8")
 
     def download_agent_package(self, con: sqlite3.Connection, query: dict[str,list[str]]) -> None:
@@ -1628,8 +1675,31 @@ tar -xzf "$TMP/agent.tar.gz" -C "$TMP/unpack"
         (PACKAGE_DIR/package["storage_name"]).unlink(missing_ok=True)
         self.send_json(200,{"status":"deleted"})
 
+    def queue_upgrade(self,con,user_id,mid,body):
+        team=self.require_team_role(con,user_id,("owner","admin"))
+        if body.get("version",APP_VERSION)!=APP_VERSION:
+            raise ApiError(409,"主控版本已变化，请刷新后重试")
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            machine=con.execute("SELECT * FROM machines WHERE id=? AND team_id=?",(mid,team)).fetchone()
+            if not machine:raise ApiError(404,"节点不存在")
+            error=upgrade_error(machine)
+            if error:raise ApiError(409,error)
+            expire_lifecycle_commands(con,mid)
+            if con.execute("SELECT 1 FROM agent_commands WHERE machine_id=? AND status IN ('pending','running')",(mid,)).fetchone():
+                raise ApiError(409,"请等待已有节点任务完成")
+            cid=uid()
+            manifest=dict(version=APP_VERSION,sha256=upgrade_assets()[0])
+            con.execute("""INSERT INTO agent_commands(id,team_id,machine_id,command_type,payload_json,status,created_by,created_at)
+                         VALUES(?,?,?,'upgrade_agent',?,'pending',?,?)""",(cid,team,mid,json.dumps(manifest),user_id,utcnow()))
+            con.execute("UPDATE machines SET pairing_code_hash=NULL,pairing_expires_at=NULL WHERE id=?",(mid,))
+            audit(con,team,user_id,"upgrade_agent","machine",mid,dict(command_id=cid,version=APP_VERSION))
+        self.send_json(202,dict(command_id=cid,status="queued",version=APP_VERSION))
+
     def api_machine_action(self, con: sqlite3.Connection, user_id: str, machine_id: str) -> None:
         body = self.json_body(); action = str(body.get("action", ""))
+        if action == "upgrade_agent":
+            return self.queue_upgrade(con,user_id,machine_id,body)
         if action not in ("restart_core","start_core","stop_core"):
             raise ApiError(400,"Unsupported action")
         machine = con.execute("SELECT * FROM machines WHERE id=?",(machine_id,)).fetchone()
@@ -1837,6 +1907,93 @@ tar -xzf "$TMP/agent.tar.gz" -C "$TMP/unpack"
         with con: con.execute("UPDATE users SET password_hash=?,token_version=token_version+1 WHERE id=?",(password_hash(new),user_id))
         self.send_json(200,{"status":"updated","session_revoked":True})
 
+    def communication(self, con, user_id, method):
+        team=self.require_team_role(con,user_id,("owner","admin"))
+        if method=="PUT":
+            try: cfg=transport.validate(self.json_body())
+            except ValueError as exc: raise ApiError(400,str(exc))
+            with con:
+                policy.write(con,'communication:'+team,cfg)
+                audit(con,team,user_id,"update","communication",team)
+        elif method!="GET": raise ApiError(405,"Method not allowed")
+        self.send_json(200,transport.config(con,team))
+
+    def retire(self,con,user_id,mid,delete):
+        team=self.require_team_role(con,user_id,("owner","admin"))
+        body=self.json_body()
+        remote=body.get("uninstall")
+        if type(remote) is not bool or (not delete and not remote):
+            raise ApiError(400,"请明确选择是否卸载节点")
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            m=con.execute("SELECT * FROM machines WHERE id=? AND team_id=?",(mid,team)).fetchone()
+            if not m:raise ApiError(404,"节点不存在")
+            if body.get("confirm")!=m["name"]:raise ApiError(400,"请输入完整节点名称确认")
+            expire_lifecycle_commands(con,mid)
+            if con.execute("SELECT 1 FROM agent_commands WHERE machine_id=? AND command_type='upgrade_agent' AND status IN ('pending','running')",(mid,)).fetchone():
+                raise ApiError(409,"请等待节点升级完成")
+            pending=con.execute("SELECT * FROM agent_commands WHERE machine_id=? AND command_type='uninstall' AND status IN ('pending','running')",(mid,)).fetchone()
+            if pending and remote:raise ApiError(409,"已有卸载请求，请在操作记录中查看")
+            if not remote:
+                if pending and pending['status']=='running' and not body.get('acknowledge_running'):
+                    raise ApiError(409,"节点可能正在卸载，不能通过删除记录中止已执行的操作")
+                self.erase_machine(con,team,mid,user_id)
+                result={"status":"deleted"}
+            else:
+                if not (PUBLIC_BASE_URL.startswith('https://') or urllib.parse.urlsplit(PUBLIC_BASE_URL).hostname in ('localhost','127.0.0.1','::1')):
+                    raise ApiError(409,"远程卸载要求主控配置 HTTPS 地址")
+                if not m['agent_token_hash'] or not m['can_retire']:
+                    raise ApiError(409,"请先使用本节点安装命令升级至支持远程卸载的 Agent")
+                if con.execute("SELECT 1 FROM agent_commands WHERE machine_id=? AND status IN ('pending','running')",(mid,)).fetchone():
+                    raise ApiError(409,"请等待已有节点任务完成")
+                cid=uid()
+                payload=json.dumps(dict(delete=delete,ticket=secrets.token_hex(32)))
+                con.execute("INSERT INTO agent_commands(id,team_id,machine_id,command_type,payload_json,status,created_by,created_at) VALUES(?,?,?,'uninstall',?,'pending',?,?)",(cid,team,mid,payload,user_id,utcnow()))
+                con.execute("UPDATE machines SET pairing_code_hash=NULL,pairing_expires_at=NULL WHERE id=?",(mid,))
+                audit(con,team,user_id,"uninstall_requested","machine",mid,dict(delete=delete))
+                result={"status":"queued","command_id":cid}
+        self.send_json(202 if remote else 200,result)
+
+    def erase_machine(self,con,team,mid,actor):
+        # All instance descendants, counters, quotas, snapshots, links and commands
+        # reference their owners with ON DELETE CASCADE. Keep audit history.
+        con.execute("DELETE FROM machines WHERE id=? AND team_id=?",(mid,team))
+        audit(con,team,actor,"delete","machine",mid)
+
+    def receipt(self,con):
+        body=self.json_body()
+        cid=body.get('id')
+        token=body.get('ticket')
+        phase=body.get('phase')
+        if not isinstance(cid,str) or not isinstance(token,str) or not re.fullmatch('[a-f0-9]{64}',token):
+            raise ApiError(400,"Invalid receipt")
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            row=con.execute("SELECT * FROM agent_commands WHERE id=? AND command_type='uninstall' AND status='running'",(cid,)).fetchone()
+            if not row:raise ApiError(409,"No active removal")
+            payload=json.loads(row['payload_json'])
+            if body.get('machine_id')!=row['machine_id'] or not hmac.compare_digest(payload.get("ticket",""),token):
+                raise ApiError(403,"Invalid receipt")
+            mid=row['machine_id']
+            if phase=='authorize' and not payload.get('authorized'):
+                if (dt.datetime.now(dt.timezone.utc)-dt.datetime.fromisoformat(row['claimed_at'])).total_seconds()>600:
+                    raise ApiError(409,"Expired removal")
+                payload['authorized']=True
+                con.execute("UPDATE agent_commands SET payload_json=? WHERE id=?",(json.dumps(payload),cid))
+            elif phase in ('complete','failed') and payload.get('authorized'):
+                ok=phase=='complete'
+                con.execute("UPDATE agent_commands SET status=?,payload_json='{}',result_json=?,completed_at=? WHERE id=?",
+                            ('succeeded' if ok else 'failed',json.dumps({'removal':phase}),utcnow(),cid))
+                if ok:
+                    if payload['delete']:
+                        self.erase_machine(con,row['team_id'],mid,row['created_by'])
+                    else:
+                        con.execute("UPDATE machines SET agent_token_hash=NULL,agent_status='unpaired',core_running=0,can_retire=0,can_upgrade=0,transport='' WHERE id=?",(mid,))
+                audit(con,row['team_id'],row['created_by'],'uninstall_'+phase,'machine',mid)
+            else:
+                raise ApiError(409,"Invalid phase")
+        self.send_json(200,dict(status=phase))
+
     def agent_api(self, con: sqlite3.Connection, path: str, method: str) -> None:
         if path == "/agent/v1/pair" and method == "POST":
             body = self.json_body(); code = str(body.get("pairing_code", ""))
@@ -1846,14 +2003,24 @@ tar -xzf "$TMP/agent.tar.gz" -C "$TMP/unpack"
             if not machine: raise ApiError(401,"配对码无效或已过期")
             agent_token = secrets.token_hex(32)
             with con:
-                paired = con.execute("UPDATE machines SET agent_token_hash=?,pairing_code_hash=NULL,pairing_expires_at=NULL,hostname=CASE WHEN ?='' THEN hostname ELSE ? END,os=CASE WHEN ?='' THEN os ELSE ? END,agent_version=? WHERE id=? AND pairing_code_hash=?",(hashlib.sha256(agent_token.encode()).hexdigest(),str(body.get("hostname","")),str(body.get("hostname","")),str(body.get("os","")),str(body.get("os","")),str(body.get("agent_version","")),machine["id"],code_hash))
+                paired = con.execute("UPDATE machines SET agent_token_hash=?,can_retire=0,can_upgrade=0,transport='',last_seen_at=NULL,core_version='',cli_version='',core_running=0,pairing_code_hash=NULL,pairing_expires_at=NULL,hostname=CASE WHEN ?='' THEN hostname ELSE ? END,os=CASE WHEN ?='' THEN os ELSE ? END,agent_version=? WHERE id=? AND pairing_code_hash=?",(hashlib.sha256(agent_token.encode()).hexdigest(),str(body.get("hostname","")),str(body.get("hostname","")),str(body.get("os","")),str(body.get("os","")),str(body.get("agent_version","")),machine["id"],code_hash))
                 if paired.rowcount != 1:
                     raise ApiError(401, "配对码无效或已过期")
-            self.send_json(200,{"machine_id":machine["id"],"agent_token":agent_token,"poll_interval_seconds":5}); return
+            transport.invalidate()
+            self.send_json(200,{"machine_id":machine["id"],"agent_token":agent_token,"poll_interval_seconds":transport.config(con,machine["team_id"])["poll"]}); return
         if path == "/agent/v1/heartbeat" and method == "POST":
             machine = self.agent_machine(con); body = self.json_body(); now = utcnow()
             with con:
+                con.execute("BEGIN IMMEDIATE")
+                machine=self.agent_machine(con)
+                con.execute("UPDATE machines SET transport=?,can_retire=?,can_upgrade=? WHERE id=?",("ws" if getattr(self,"is_ws",False) else "http",int(body.get("can_retire") is True),int(body.get("can_upgrade") is True),machine["id"]))
                 con.execute("UPDATE machines SET hostname=?,os=?,agent_version=?,core_version=?,cli_version=?,core_running=?,agent_status='online',last_seen_at=? WHERE id=?",(str(body.get("hostname","")),str(body.get("os","")),str(body.get("agent_version","")),str(body.get("core_version") or ""),str(body.get("cli_version") or ""),1 if body.get("core_running") else 0,now,machine["id"]))
+                # Bind the heartbeat to this trial, including same-version reinstalls.
+                trial=body.get("upgrade_id")
+                if isinstance(trial,str) and trial:
+                    con.execute("""UPDATE agent_commands SET result_json=? WHERE id=? AND machine_id=?
+                        AND command_type='upgrade_agent' AND status='running'""",
+                        (json.dumps({"heartbeat":body.get("agent_version")}),trial,machine["id"]))
                 for report in body.get("instances",[]):
                     instance_id = str(report.get("instance_id","")); instance_name = str(report.get("instance_name",""))
                     inst = con.execute("SELECT id FROM node_instances WHERE id=? AND machine_id=? AND instance_name=?",(instance_id,machine["id"],instance_name)).fetchone()
@@ -1863,7 +2030,7 @@ tar -xzf "$TMP/agent.tar.gz" -C "$TMP/unpack"
                     rx = max(0,int(report.get("rx_bytes") or 0)); tx = max(0,int(report.get("tx_bytes") or 0))
                     if status == "ok" and report.get("rx_bytes") is not None and report.get("tx_bytes") is not None:
                         policy.record(con, instance_id, now, rx, tx, report.get("counters"))
-                    if status == "ok":
+                    if status == "ok" and "peers" in report:
                         peers = report.get("peers") or []
                         con.execute("DELETE FROM peer_snapshots WHERE instance_id=?",(instance_id,))
                         for peer in peers[:1000]:
@@ -1874,32 +2041,64 @@ tar -xzf "$TMP/agent.tar.gz" -C "$TMP/unpack"
                 if detached:
                     blocked["detached"] = detached
             cfg = policy.settings(con)
-            self.send_json(200,{"status":"ok","quota":blocked,"log_mb":cfg["log_mb"] if cfg["auto"] else 0}); return
+            self.send_json(200,{"status":"ok","communication":transport.config(con,machine["team_id"]),"quota":blocked,"log_mb":cfg["log_mb"] if cfg["auto"] else 0}); return
         if path == "/agent/v1/commands/next" and method == "GET":
             machine = self.agent_machine(con)
             with con:
                 con.execute("BEGIN IMMEDIATE")
-                row = con.execute("SELECT * FROM agent_commands WHERE machine_id=? AND status='pending' ORDER BY created_at,rowid LIMIT 1",(machine["id"],)).fetchone()
+                machine=self.agent_machine(con)
+                expire_lifecycle_commands(con,machine["id"])
+                claim=self.headers.get("X-ETCC-Claim","")
+                if claim and not re.fullmatch("[a-f0-9]{32}",claim):
+                    raise ApiError(400,"Invalid claim")
+                row=None
+                if claim:
+                    row=con.execute("SELECT * FROM agent_commands WHERE machine_id=? AND claim_key=? AND status='running'",(machine["id"],claim)).fetchone()
                 if not row:
-                    self.send_json(200,{"command":None}); return
-                con.execute("UPDATE agent_commands SET status='running',claimed_at=? WHERE id=? AND status='pending'",(utcnow(),row["id"]))
-            self.send_json(200,{"command":{"id":row["id"],"command_type":row["command_type"],"payload":json.loads(row["payload_json"] or "{}")}}); return
+                    row=con.execute("SELECT * FROM agent_commands WHERE machine_id=? AND status='pending' ORDER BY created_at,rowid LIMIT 1",(machine["id"],)).fetchone()
+                    if row:
+                        con.execute("UPDATE agent_commands SET status='running',claimed_at=?,claim_key=? WHERE id=? AND status='pending'",(utcnow(),claim,row["id"]))
+                # Only the immutable panel release may supply executable assets.
+                # Keep the blobs out of SQLite and bind retries to the queued hashes.
+                if row and row["command_type"]=="upgrade_agent":
+                    hashes,files=upgrade_assets()
+                    manifest=json.loads(row["payload_json"])
+                    error=upgrade_error(machine)
+                    if error or manifest!=dict(version=APP_VERSION,sha256=hashes):
+                        result=json.dumps({"error":error or "主控升级包已变化，请重新下发"},ensure_ascii=False)
+                        con.execute("UPDATE agent_commands SET status='failed',completed_at=?,result_json=? WHERE id=?",(utcnow(),result,row["id"]))
+                        row=None
+            # Commit expiry and claims before any network write, including an empty queue.
+            command=None if row is None else {"id":row["id"],"command_type":row["command_type"],"payload":json.loads(row["payload_json"] or "{}")}
+            if command and command["command_type"]=="upgrade_agent":
+                command["payload"]["files"]={k:base64.b64encode(v).decode("ascii") for k,v in files.items()}
+            self.send_json(200,{"command":command}); return
         m = re.fullmatch(r"/agent/v1/commands/([^/]+)/result",path)
         if m and method == "POST":
-            machine = self.agent_machine(con); command_id = m.group(1); body = self.json_body()
+            command_id = m.group(1); body = self.json_body()
             status = str(body.get("status","failed"))
             if status not in ("succeeded","failed"): raise ApiError(400,"Invalid command status")
             con.execute("BEGIN IMMEDIATE")
+            machine = self.agent_machine(con)
             row = con.execute("SELECT * FROM agent_commands WHERE id=? AND machine_id=?",(command_id,machine["id"])).fetchone()
             if not row: raise ApiError(404,"Command not found")
+            if row['command_type']=='uninstall' and status=='succeeded':
+                raise ApiError(409,"Removal requires a separate receipt")
             if row["status"] in ("succeeded","failed"):
                 self.send_json(200,{"status":"recorded"}); return
             if row["status"]!="running":
                 raise ApiError(409,"Command not claimed")
             result = body.get("result",{}) if isinstance(body.get("result",{}),dict) else {"detail":str(body.get("result"))}
+            if row["command_type"]=="upgrade_agent" and status=="succeeded":
+                target=json.loads(row["payload_json"])["version"]
+                if (result.get("version")!=target or machine["agent_version"]!=target or
+                    json.loads(row["result_json"]).get("heartbeat")!=target):
+                    raise ApiError(409,"请等待目标版本节点心跳")
             now = utcnow()
             with con:
                 con.execute("UPDATE agent_commands SET status=?,result_json=?,completed_at=? WHERE id=?",(status,json.dumps(result,ensure_ascii=False)[:16000],now,command_id))
+                if row["command_type"]=="uninstall":
+                    con.execute("UPDATE agent_commands SET payload_json='{}' WHERE id=?",(command_id,))
                 if status == "succeeded":
                     cmd = con.execute("SELECT instance_id,command_type,payload_json FROM agent_commands WHERE id=?",(command_id,)).fetchone()
                     if cmd and cmd["instance_id"] and cmd["command_type"]=="deploy_config":
@@ -1949,7 +2148,7 @@ def agent_uninstaller():
     return """#!/usr/bin/env bash
 set -euo pipefail
 for python in /usr/bin/python3 /usr/local/bin/python3; do
-  if [[ -x "$python" ]] && "$python" -I -c 'import tomllib' 2>/dev/null; then
+  if [[ -x "$python" ]] && "$python" -I -B -c 'import tomllib' 2>/dev/null; then
     # Keep local custom-path uninstall retryable even after its unit was removed.
     if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
       here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -1968,6 +2167,37 @@ def sh_quote(value: str) -> str:
     return "'" + value.replace("'", "'\\''") + "'"
 
 
+def upgrade_error(machine):
+    if not machine["agent_token_hash"]:
+        return "请先安装并配对节点"
+    version=machine["agent_version"]
+    current=tuple(map(int,version.split("."))) if re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6}){2}",version) else ()
+    if not machine["can_upgrade"] or current<(1,0,2):
+        return "当前节点不支持自动升级，请在原主机手动升级到 v1.0.2 或更高版本，使用 HTTPS 连接后等待心跳"
+    if current>tuple(map(int,APP_VERSION.split("."))):
+        return "节点版本高于主控，不能自动降级"
+
+
+def upgrade_assets():
+    files={name:(ROOT.parent/"agent"/name).read_bytes() for name in ("agent.py","ws.zip")}
+    return {k:hashlib.sha256(v).hexdigest() for k,v in files.items()},files
+
+
+def expire_lifecycle_commands(con,mid=None):
+    # Do not run stale upgrades or removals when a disconnected host returns.
+    sql="""UPDATE agent_commands SET status='failed',completed_at=?,payload_json='{}',
+           result_json=CASE WHEN status='pending' THEN ? ELSE ? END
+           WHERE command_type=? AND
+           ((status='pending' AND julianday(created_at)<=julianday('now','-24 hours')) OR
+            (status='running' AND julianday(claimed_at)<=julianday('now','-30 minutes')))"""
+    if mid is not None:sql+=" AND machine_id=?"
+    for kind,name in (("uninstall","卸载"),("upgrade_agent","升级")):
+        args=[utcnow(),json.dumps({"error":name+"命令已过期，未领取"}),
+              json.dumps({"error":"未收到"+name+"完成回执，请人工核实节点状态"}),kind]
+        if mid is not None:args.append(mid)
+        con.execute(sql,args)
+
+
 def cleanup_storage() -> None:
     con = db_connect()
     try:
@@ -1979,6 +2209,7 @@ def cleanup_storage() -> None:
                 policy.prune(con,PACKAGE_DIR,BACKUP_DIR,cfg)
                 RUNTIME.prune()
         with con:
+            expire_lifecycle_commands(con)
             con.execute("""UPDATE agent_commands SET status='failed',result_json=?,completed_at=?
                 WHERE status IN ('pending','running') AND julianday(created_at)<julianday('now','-7 days')""",
                 (json.dumps({"error":"command expired after 7 days"}),utcnow()))

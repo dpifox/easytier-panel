@@ -42,7 +42,8 @@ with tempfile.TemporaryDirectory() as tmp:
             rows=[dict(instance_id=iids[j],instance_name='ab'[j],telemetry_status='ok',state='running',
                        rx_bytes=sum(x[0] for x in counters.values()),tx_bytes=sum(x[1] for x in counters.values()),counters=counters)
                   for j,counters in enumerate([conns,{'x':[other,0]}])]
-            return request('/agent/v1/heartbeat',dict(agent_version='0.9.0',instances=rows,core_running=True),auth=agent)['quota']
+            return request('/agent/v1/heartbeat',dict(agent_version='0.9.0',core_version='easytier-core 2.6.4-8428a89d',
+                                                      cli_version='easytier-cli v2.6.3',instances=rows,core_running=True),auth=agent)['quota']
         def usage(nid=''):
             return next(g for g in request('/api/usage') if g['network_id']==nid)
         beat({'a':[100,30],'b':[50,20]})
@@ -96,6 +97,11 @@ with tempfile.TemporaryDirectory() as tmp:
         beat({'b':[11,6]})
         assert usage()['total']==287
         subprocess.run(['node',ROOT/'tests/ui_test.js'],env=dict(env,TEST_BASE=base,TEST_TOKEN=token),check=True)
+        pair=request(url+'/install-link',{})['install_url'].split('token=')[1]
+        agent=request('/agent/v1/pair',dict(pairing_code=pair,agent_version='1.0.0'))['agent_token']
+        new=request('/api/machines')[0]
+        assert new['agent_version']=='1.0.0' and new['agent_status']=='paired'
+        assert not new['core_version'] and not new['cli_version'] and not new['last_seen_at']
         print('POLICY TEST PASSED')
     finally:
         proc.terminate();proc.wait()

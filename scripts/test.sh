@@ -10,11 +10,14 @@ for script in *.sh scripts/*.sh tests/*.sh; do bash -n "$script"; done
 python3 tests/runtime_test.py
 python3 tests/migration_test.py
 python3 tests/smoke_test.py
+python3 tests/communication_test.py
+python3 tests/upgrade_test.py
 python3 tests/policy_test.py
 python3 tests/managed_test.py
 python3 tests/installer_test.py
 python3 tests/panel_service_test.py
 python3 tests/node_installer_test.py
+python3 tests/windows_layout_test.py
 python3 tests/network_link_test.py
 toml="$(mktemp)"
 trap 'rm -f -- "$toml"' EXIT

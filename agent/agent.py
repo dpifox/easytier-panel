@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""EasyTier Control Center node Agent. Python 3.11+, standard library only."""
+"""EasyTier Control Center node Agent. Python 3.11+, bundled WebSocket transport."""
 from __future__ import annotations
 
 import base64
@@ -9,6 +9,8 @@ import json
 import os
 import re
 import signal
+import socket
+import secrets
 import subprocess
 import sys
 import time
@@ -19,7 +21,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.13.0"
+sys.path.insert(0,str(Path(__file__).resolve().with_name("ws.zip")))
+VERSION = "1.0.2"
 SERVER_URL = os.environ.get("ET_PANEL_URL", "").rstrip("/")
 PAIRING_CODE = os.environ.get("ET_PANEL_PAIRING_CODE", "")
 STATE_DIR = Path(os.environ.get("ET_AGENT_STATE_DIR", "/opt/easytier-agent/state"))
@@ -27,7 +30,8 @@ CONFIG_DIR = Path(os.environ.get("ET_AGENT_CONFIG_DIR", "/opt/easytier-agent/con
 CORE_BIN = Path(os.environ.get("ET_EASYTIER_CORE_BIN", "/opt/easytier-agent/bin/easytier-core"))
 CLI_BIN = Path(os.environ.get("ET_EASYTIER_CLI_BIN", "/opt/easytier-agent/bin/easytier-cli"))
 RPC_PORTAL = os.environ.get("ET_AGENT_RPC_PORTAL", "127.0.0.1:15888")
-POLL_INTERVAL = max(2, int(os.environ.get("ET_AGENT_POLL_INTERVAL", "5")))
+POLL_INTERVAL = max(2, int(os.environ.get("ET_AGENT_POLL_INTERVAL", "15")))
+UPDATES = Path(os.environ["ET_AGENT_UPDATE_DIR"]) if os.environ.get("ET_AGENT_UPDATE_DIR") else None
 TOKEN_FILE = STATE_DIR / "agent.token"
 RUNNING = True
 LAST_STARTED = None
@@ -37,12 +41,13 @@ def log(message: str) -> None:
     print(f"[{time.strftime('%Y-%m-%dT%H:%M:%S%z')}] {message}", flush=True)
 
 
-def request_json(method: str, path: str, token: str | None = None, payload: dict | None = None, timeout: int = 30) -> dict:
+def request_json(method: str, path: str, token: str | None = None, payload: dict | None = None, timeout: int = 30, claim: str = "") -> dict:
     url = SERVER_URL + path
     data = json.dumps(payload or {}).encode() if payload is not None else None
     headers = {"User-Agent": f"easytier-agent/{VERSION}"}
     if data is not None:
         headers["Content-Type"] = "application/json"
+    if claim:headers["X-ETCC-Claim"]=claim
     if token:
         headers["Authorization"] = "Bearer " + token
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -56,7 +61,7 @@ def request_json(method: str, path: str, token: str | None = None, payload: dict
 
 
 def hostname() -> str:
-    return os.environ.get("HOSTNAME") or os.uname().nodename
+    return os.environ.get("HOSTNAME") or socket.gethostname()
 
 
 def pair_or_load_token() -> str:
@@ -140,6 +145,31 @@ def reconcile_quota(proc, rule):
     return proc
 
 
+def check_storage_paths(config):
+    # EasyTier resolves relative log and credential paths from its working directory.
+    logger=config.get("file_logger")
+    paths=[config.get("credential_file"),config.get("file_log_dir")]
+    if isinstance(logger,dict):paths.append(logger.get("dir"))
+    base=STATE_DIR.resolve()
+    for value in paths:
+        if not value:continue
+        dest=base/"core-state"/str(value)
+        if not dest.resolve().is_relative_to(base):
+            raise ValueError("节点日志及凭据文件必须位于本节点 state 目录内")
+
+
+def verify_local_data():
+    for base in (CONFIG_DIR,STATE_DIR):
+        if base.is_symlink():raise RuntimeError("节点数据目录不能是软链接")
+        base.mkdir(parents=True,exist_ok=True)
+        for parent,dirs,files in os.walk(base,followlinks=False):
+            for name in dirs+files:
+                item=Path(parent)/name
+                info=item.lstat()
+                if item.is_symlink() or getattr(info,"st_file_attributes",0)&0x400 or (item.is_file() and info.st_nlink>1):
+                    raise RuntimeError("节点数据存在异常链接 "+str(item))
+
+
 def start_core(proc: subprocess.Popen | None) -> subprocess.Popen:
     if core_is_running(proc):
         return proc
@@ -151,6 +181,8 @@ def start_core(proc: subprocess.Popen | None) -> subprocess.Popen:
         raise RuntimeError(f"EasyTier Core binary not found: {core_bin}")
     state = STATE_DIR / "core-state"
     state.mkdir(parents=True, exist_ok=True)
+    for file in files:
+        check_storage_paths(tomllib.loads(file.read_text()))
     active = CONFIG_DIR
     if quota()["instances"] or quota().get("detached"):
         # Keep the source TOMLs intact. Only the permitted instances enter Core's directory.
@@ -164,8 +196,11 @@ def start_core(proc: subprocess.Popen | None) -> subprocess.Popen:
             "--rpc-portal", RPC_PORTAL, "--rpc-portal-whitelist", "127.0.0.1/32,::1/128"]
     with open(STATE_DIR / "easytier-core.log", "ab", buffering=0) as log_file:
         env = dict(os.environ, XDG_STATE_HOME=str(state.resolve()), XDG_DATA_HOME=str(state.resolve()))
+        # Never inherit a host's EasyTier file locations or the panel pairing secret.
+        for key in ("ET_FILE_LOG_DIR","ET_CREDENTIAL_FILE","ET_CONFIG_DIR","ET_CONFIG_FILE","ET_PANEL_PAIRING_CODE"):
+            env.pop(key,None)
         proc = subprocess.Popen(args, cwd=state, env=env, stdin=subprocess.DEVNULL,
-                                stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True)
+                                stdout=log_file, stderr=subprocess.STDOUT, start_new_session=os.name!="nt")
     time.sleep(1.0)
     if proc.poll() is not None:
         raise RuntimeError(f"EasyTier Core exited during startup (code {proc.returncode}); inspect {STATE_DIR/'easytier-core.log'}")
@@ -584,7 +619,7 @@ def validate_with_core(candidate: Path) -> None:
 
 def normalize_config(text: str, instance_id: str, instance_name: str) -> str:
     # Only remove top-level identity fields. A same-named key inside a TOML table is not an instance identity.
-    tomllib.loads(text)
+    check_storage_paths(tomllib.loads(text))
     kept = []
     current_table = None
     for line in text.splitlines():
@@ -866,13 +901,220 @@ def cli_version() -> str | None:
     except Exception: return None
 
 
+class Channel:
+    """One outstanding request. Preserve claim keys on WS -> HTTP replay."""
+    def __init__(self,token):
+        self.token=token
+        self.ws=None
+        self.retry=0
+        self.claim=''
+        self.wake=True
+        self.config=dict(mode='auto',poll=POLL_INTERVAL,heartbeat=15,traffic=30,topology=30,retry=60)
+        self.sample={'traffic':0,'topology':0}
+
+    def update(self,cfg):
+        if not cfg:return
+        if self.config['mode']=='http' and cfg.get('mode')=='auto':self.retry=0
+        for k in self.config:
+            v=cfg.get(k)
+            if (k=='mode' and v in ('auto','http')) or (k!='mode' and type(v) is int and 2<=v<=600):
+                self.config[k]=v
+        if self.config['mode']=='http' and self.ws:
+            self.disconnect()
+
+    def disconnect(self):
+        ws,self.ws=self.ws,None
+        self.retry=time.monotonic()+self.config['retry']
+        self.wake=True
+        if ws:
+            try:ws.close()
+            except Exception:pass
+            log('Switching to HTTP polling')
+
+    def connect(self):
+        if self.ws or self.config['mode']!='auto' or time.monotonic()<self.retry:return
+        try:
+            from websockets.sync.client import connect
+            url=re.sub('^http','ws',SERVER_URL)+'/agent/v1/ws'
+            self.ws=connect(url,additional_headers={'Authorization':'Bearer '+self.token},proxy=None,
+                            open_timeout=5,close_timeout=1,ping_interval=None,compression=None,
+                            max_size=8*1024*1024,max_queue=4)
+            self.wake=True
+            log('Connected via WebSocket')
+            return True
+        except Exception as exc:
+            self.disconnect()
+            log('WS unavailable (%s), using HTTP'%type(exc).__name__)
+
+    def push(self,message):
+        if 'wake' in message:
+            self.wake |= bool(message['wake'])
+            self.update(message.get('settings'))
+            return True
+        return False
+
+    def wait(self,delay):
+        if not self.ws:
+            time.sleep(delay)
+            return
+        try:self.push(json.loads(self.ws.recv(timeout=delay)))
+        except TimeoutError:pass
+        except Exception:self.disconnect()
+
+    def request(self,method,path,payload=None):
+        if path.endswith('/next'):
+            if not self.claim:self.claim=secrets.token_hex(16)
+            response=self.exchange(method,path,payload,self.claim)
+            self.claim=''
+            return response
+        return self.exchange(method,path,payload,'')
+
+    def exchange(self,method,path,payload,claim):
+        if self.ws:
+            try:
+                self.ws.send(json.dumps(dict(path=path,body=payload or {},claim=claim),separators=(',',':')))
+                deadline=time.monotonic()+15
+                while True:
+                    msg=json.loads(self.ws.recv(timeout=max(0,deadline-time.monotonic())))
+                    if not self.push(msg):break
+            except Exception:
+                self.disconnect()
+            else:
+                if msg['code']>=400:raise RuntimeError(str(msg['data'].get('error'))[:300])
+                return msg['data']
+        return request_json(method,path,self.token,payload,claim=claim)
+
+LINK=None
+
+def communicate(method,path,token,payload=None):
+    return LINK.request(method,path,payload) if LINK else request_json(method,path,token,payload)
+
+
+def can_upgrade():
+    # Only supervised installations can restart and select an updated Agent.
+    url=urllib.parse.urlsplit(SERVER_URL)
+    return (UPDATES is not None and UPDATES.is_dir() and not UPDATES.is_symlink()
+            and (url.scheme=="https" or (url.scheme=="http" and url.hostname in ("127.0.0.1","::1","localhost"))))
+
+
+def check_slot(record):
+    if record["slot"] not in ("a","b"):
+        raise ValueError("升级目录无效")
+    folder=UPDATES/record["slot"]
+    if folder.is_symlink():
+        raise ValueError("升级目录不能是链接")
+    for name in ("agent.py","ws.zip"):
+        path=folder/name
+        if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!=record["sha256"][name]:
+            raise ValueError(name+" SHA-256 校验失败")
+    return folder/"agent.py"
+
+
+def stage_upgrade(command,proc):
+    if not can_upgrade():
+        raise RuntimeError("自动升级需要 HTTPS 和新版节点安装器")
+    if any((UPDATES/name).exists() for name in ("pending.json","trial.json")):
+        raise RuntimeError("已有升级任务")
+    payload=command["payload"]
+    target=payload["version"]
+    if not re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6}){2}",target) or tuple(map(int,target.split(".")))<tuple(map(int,VERSION.split("."))):
+        raise ValueError("目标版本无效或低于当前版本")
+    # Alternate between two slots. The installer and the last good release stay intact.
+    slot="b" if Path(__file__).parent==UPDATES/"a" else "a"
+    record=dict(id=command["id"],slot=slot,version=target,sha256=payload["sha256"],running=core_is_running(proc))
+    folder=UPDATES/slot
+    folder.mkdir(mode=0o700,exist_ok=True)
+    if folder.is_symlink():
+        raise ValueError("升级目录不能是链接")
+    for name in ("agent.py","ws.zip"):
+        data=base64.b64decode(payload["files"][name],validate=True)
+        if hashlib.sha256(data).hexdigest()!=record["sha256"][name]:
+            raise ValueError(name+" SHA-256 校验失败")
+        atomic_write_bytes(folder/name,data)
+    program=check_slot(record)
+    result=subprocess.run([sys.executable,"-I","-B",program,"--upgrade-check"],
+                          capture_output=True,timeout=15)
+    if result.returncode or result.stdout.strip()!=target.encode():
+        raise RuntimeError("新 Agent 版本或启动检查失败，保留当前版本")
+    atomic_write_bytes(UPDATES/"pending.json",json.dumps(record).encode())
+
+
+def finish_upgrade(token,proc):
+    # Only commit after the selected version's first acknowledged heartbeat.
+    # Keep the trial receipt for retry if the connection drops while reporting.
+    trial=UPDATES/"trial.json"
+    if not trial.exists():return
+    record=json.loads(trial.read_bytes())
+    if record["version"]==VERSION and Path(__file__).parent==UPDATES/record["slot"]:
+        if record.get("running") and not core_is_running(proc) and allowed_configs(quota()) and not (STATE_DIR/"manual-stop").exists():
+            raise RuntimeError("等待 Core 恢复后确认升级")
+        atomic_write_bytes(UPDATES/"current.json",trial.read_bytes())
+        report_command(token,record["id"],"succeeded",{"version":VERSION})
+    else:
+        report_command(token,record["id"],"failed",{"error":"新版启动未完成，已恢复原版本","version":VERSION})
+    trial.unlink()
+
+
+def launch():
+    import runpy
+    if UPDATES is None or not UPDATES.is_dir() or UPDATES.is_symlink():
+        return main()
+    pending,trial,current=(UPDATES/name for name in ("pending.json","trial.json","current.json"))
+    # If a trial process exited before its first heartbeat, restart the previous slot.
+    choices=[current]
+    if pending.exists() and not trial.exists():
+        pending.replace(trial)
+        choices.insert(0,trial)
+    for path in choices:
+        if not path.is_file():continue
+        try:
+            record=json.loads(path.read_bytes())
+            program=check_slot(record)
+            namespace=runpy.run_path(str(program))
+            if namespace["VERSION"]!=record["version"]:
+                raise ValueError("Agent 版本不符")
+            entry=namespace["main"]
+        except Exception as exc:
+            log(f"Cannot load updated Agent: {exc}")
+            continue
+        return entry()
+    return main()
+
+
+def can_retire():
+    return (os.environ.get('ET_REMOTE_REMOVE')=='1' and
+            (SERVER_URL.startswith('https://') or os.name!='nt' and urllib.parse.urlsplit(SERVER_URL).hostname in ('127.0.0.1','localhost','::1')))
+
+
+def request_removal(command):
+    if not can_retire():
+        raise RuntimeError('远程卸载需要 HTTPS 和新版节点安装器')
+    ticket=command['payload']['ticket']
+    if not re.fullmatch('[a-f0-9]{64}',ticket):raise ValueError('Invalid ticket')
+    data=json.dumps(dict(id=command['id'],ticket=ticket)).encode()
+    atomic_write_bytes(STATE_DIR/'retire.request',data)
+
+
 def send_heartbeat(token: str, proc: subprocess.Popen | None) -> subprocess.Popen | None:
     running = core_is_running(proc)
-    response = request_json("POST","/agent/v1/heartbeat",token,{
+    now=time.monotonic()
+    due={k for k in ('traffic','topology') if not LINK or now-LINK.sample[k]>=LINK.config[k] or not LINK.sample[k]}
+    reports=collect_instances(running) if due else []
+    for item in reports:
+        if 'traffic' not in due:
+            for key in ('rx_bytes','tx_bytes','counters'):item.pop(key,None)
+        if 'topology' not in due:item.pop('peers',None)
+    trial=UPDATES/"trial.json" if UPDATES else None
+    response = communicate("POST","/agent/v1/heartbeat",token,{
+        "upgrade_id":json.loads(trial.read_bytes())["id"] if trial and trial.is_file() else None,
+        "can_retire":can_retire(),"can_upgrade":can_upgrade(),
         "hostname":hostname(),"os":sys.platform,"agent_version":VERSION,
         "core_version":core_version(),"cli_version":cli_version(),"core_running":running,
-        "instances":collect_instances(running),
+        "instances":reports,
     })
+    if LINK:
+        for k in due:LINK.sample[k]=now
+        LINK.update(response.get('communication'))
     limit = response.get("log_mb")
     logfile = STATE_DIR / "easytier-core.log"
     if type(limit) is int and 1 <= limit <= 4096:
@@ -891,7 +1133,7 @@ def send_heartbeat(token: str, proc: subprocess.Popen | None) -> subprocess.Pope
 
 
 def poll_command(token: str) -> dict | None:
-    result = request_json("GET","/agent/v1/commands/next",token)
+    result = communicate("GET","/agent/v1/commands/next",token)
     return result.get("command")
 
 
@@ -971,6 +1213,8 @@ def remove_network_link(proc: subprocess.Popen | None, payload: dict) -> tuple[s
         raise NetworkLinkError("No local network link state exists; refusing to guess what to remove")
     state = json.loads(state_file.read_text())
     id_a = str(state.get("instance_a_id") or ""); id_b = str(state.get("instance_b_id") or "")
+    if not all(re.fullmatch(r"[0-9a-fA-F-]{36}", k) for k in (id_a,id_b)) or id_a==id_b:
+        raise NetworkLinkError("Invalid gateway instance ids")
     path_a = CONFIG_DIR / f"{id_a}.toml"; path_b = CONFIG_DIR / f"{id_b}.toml"
     if not path_a.is_file() or not path_b.is_file():
         raise NetworkLinkError("Gateway config file is missing; manual recovery is required")
@@ -1017,6 +1261,8 @@ def execute_command(proc: subprocess.Popen | None, command: dict) -> tuple[subpr
         if kind in ("apply_network_link","remove_network_link"):
             raise NetworkLinkError("Node paused by traffic policy",rolled_back=True)
         raise RuntimeError("Instance is detached or the traffic quota has been reached")
+    if os.name=="nt" and kind in ("apply_network_link","remove_network_link"):
+        raise RuntimeError("仅 Linux 支持网关互通")
     if kind == "deploy_config":
         deployed = deploy_config(proc,payload)
         manual.unlink(missing_ok=True)
@@ -1041,7 +1287,7 @@ def execute_command(proc: subprocess.Popen | None, command: dict) -> tuple[subpr
 
 
 def report_command(token: str, command_id: str, status: str, result: dict) -> None:
-    request_json("POST",f"/agent/v1/commands/{urllib.parse.quote(command_id)}/result",token,{"status":status,"result":result})
+    communicate("POST",f"/agent/v1/commands/{urllib.parse.quote(command_id)}/result",token,{"status":status,"result":result})
 
 
 def handle_signal(signum, frame) -> None:
@@ -1050,10 +1296,11 @@ def handle_signal(signum, frame) -> None:
 
 
 def main() -> int:
-    global CORE_BIN, CLI_BIN
+    global CORE_BIN, CLI_BIN, LINK
     if not SERVER_URL:
         log("ET_PANEL_URL is required")
         return 2
+    verify_local_data()
     CORE_BIN = resolve_binary(CORE_BIN,"easytier-core")
     CLI_BIN = resolve_binary(CLI_BIN,"easytier-cli")
     cv, qv = core_version(), cli_version()
@@ -1062,8 +1309,6 @@ def main() -> int:
         q_match = re.search(r"\d+\.\d+\.\d+", qv)
         if c_match and q_match and c_match.group(0) != q_match.group(0):
             log(f"WARNING: EasyTier Core ({cv}) and CLI ({qv}) versions differ; telemetry compatibility is not guaranteed")
-    STATE_DIR.mkdir(parents=True,exist_ok=True)
-    CONFIG_DIR.mkdir(parents=True,exist_ok=True)
     signal.signal(signal.SIGTERM,handle_signal)
     signal.signal(signal.SIGINT,handle_signal)
     token = pair_or_load_token()
@@ -1079,11 +1324,16 @@ def main() -> int:
         except Exception as exc: log(f"Initial Core start failed: {exc}")
     else:
         log("No managed instances yet; waiting for configuration deployment")
+    LINK=Channel(token)
+    last_poll=0.0
     last_heartbeat = 0.0
     retries = 0
     next_retry = 0.0
+    trial_started=time.monotonic() if UPDATES and (UPDATES/"trial.json").is_file() else None
     log(f"Connected to {SERVER_URL}; poll interval {POLL_INTERVAL}s")
     while RUNNING:
+        if os.name=="nt" and (STATE_DIR/"stop.request").exists():break
+        if LINK.connect():last_heartbeat=0
         try:
             if proc is not None and not core_is_running(proc):
                 if retries < 3 and time.monotonic() >= next_retry and allowed_configs(quota()) and not (STATE_DIR/"manual-stop").exists():
@@ -1096,17 +1346,38 @@ def main() -> int:
         except Exception as exc:
             log(f"Core recovery attempt failed: {exc}")
         try:
-            if time.time() - last_heartbeat >= 15:
+            if time.monotonic()-last_heartbeat >= LINK.config['heartbeat'] or not last_heartbeat:
                 proc = send_heartbeat(token,proc)
-                last_heartbeat = time.time()
+                if trial_started is not None:
+                    finish_upgrade(token,proc)
+                    trial_started=None
+                last_heartbeat = time.monotonic()
         except Exception as exc:
+            last_heartbeat = time.monotonic()
             log(f"Heartbeat failed: {exc}")
+            if trial_started is not None and time.monotonic()-trial_started>120:
+                log("Upgrade confirmation timed out; restarting")
+                break
         try:
-            command = poll_command(token)
+            command=None
+            if LINK.wake or time.monotonic()-last_poll >= (max(60,LINK.config['poll']) if LINK.ws else LINK.config['poll']):
+                LINK.wake=False
+                last_poll=time.monotonic()
+                command=poll_command(token)
             if command:
                 command_id = str(command.get("id",""))
                 log(f"Received command {command.get('command_type')} ({command_id})")
                 try:
+                    if command.get("command_type")=="upgrade_agent":
+                        stage_upgrade(command,proc)
+                        log("Upgrade verified; restarting through local supervisor")
+                        break
+                    if command.get("command_type")=="uninstall":
+                        request_removal(command)
+                        log("Removal requested; waiting for local supervisor")
+                        if os.name=="nt":break
+                        LINK.wait(1)
+                        continue
                     proc,result = execute_command(proc,command)
                     status = "succeeded"
                     retries = 0
@@ -1119,6 +1390,8 @@ def main() -> int:
                     if hasattr(exc,"rolled_back"):
                         result["rolled_back"] = bool(getattr(exc,"rolled_back"))
                     status = "failed"
+                LINK.sample=dict(traffic=0,topology=0)
+                LINK.wake=True
                 last_heartbeat = 0
                 for attempt in range(3):
                     try:
@@ -1129,10 +1402,16 @@ def main() -> int:
                         time.sleep(1)
         except Exception as exc:
             log(f"Command polling failed: {exc}")
-        time.sleep(POLL_INTERVAL)
+        if LINK.wake and command:continue
+        LINK.wait(0.5)
+    if LINK.ws: LINK.disconnect()
     stop_core(proc)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if sys.argv[1:]==["--upgrade-check"]:
+        import websockets.sync.client
+        print(VERSION)
+    else:
+        raise SystemExit(launch())

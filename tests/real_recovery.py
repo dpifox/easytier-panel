@@ -10,6 +10,11 @@ with tempfile.TemporaryDirectory() as tmp:
     with socket.socket() as s:
         s.bind(('127.0.0.1',0))
         a.RPC_PORTAL='127.0.0.1:'+str(s.getsockname()[1])
+    a.check_storage_paths({"file_logger":{"dir":"logs"},"credential_file":"keys/node.key"})
+    for config in ({"file_logger":{"dir":"../../outside"}},{"credential_file":str(a.STATE_DIR.parent/"external.key")}):
+        try:a.check_storage_paths(config)
+        except ValueError:pass
+        else:raise AssertionError("External storage path accepted")
     iid=str(uuid.uuid4())
     path=a.CONFIG_DIR/(iid+'.toml')
     good='listeners=[]\n[network_identity]\nnetwork_name="check"\nnetwork_secret="test"\n[flags]\nno_tun=true\ndisable_p2p=true\n'

@@ -1,7 +1,11 @@
 """Native Agent lifecycle. Also embedded in panel-generated standalone scripts."""
 import argparse
+import base64
+import fcntl
+import tarfile
 from contextlib import contextmanager
 import grp
+import hashlib
 import ipaddress
 import json
 import os
@@ -120,9 +124,88 @@ def verify_account(marker):
     return account
 
 
+def removal_units():
+    path=UNIT.with_name("etcc-agent-remove.path")
+    service=path.with_suffix('.service')
+    link=path.parent/'multi-user.target.wants'/path.name
+    for f in (path,service):
+        require(not f.is_symlink() and (not f.exists() or f.read_text().startswith("# ETCC removal v1\n")),
+                f"卸载服务名称冲突 {f}")
+    require((not link.is_symlink() and not link.exists()) or (link.is_symlink() and link.resolve()==path),
+            "卸载服务链接冲突")
+    return path,service,link
+
+
+def register_removal(home,root,script,base):
+    # Never grant the regular Agent general sudo or a command execution API.
+    # Bind the privileged entry point to the installer's digest and panel URL.
+    path,service,_=removal_units()
+    write(home/'remove.py',script,0o600)
+    digest=hashlib.sha256(script).hexdigest()
+    src=(f"import hashlib,sys;d=open('{root}/remove.py','rb').read();"
+         f"hashlib.sha256(d).hexdigest()=='{digest}' or sys.exit(1);"
+         f"exec(compile(d,'remove.py','exec'))")
+    write(service,f"""# ETCC removal v1
+[Unit]
+Description=EasyTier confirmed node removal
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart={sys.executable} -I -B -c "{src}" remote {base}
+TimeoutStartSec=240
+UMask=0077
+""",0o644)
+    write(path,f"""# ETCC removal v1
+[Unit]
+Description=EasyTier removal requests
+[Path]
+PathExists={root}/state/retire.request
+[Install]
+WantedBy=multi-user.target
+""",0o644)
+
+
+def remote(base):
+    import time
+    import urllib.request
+    import urllib.parse
+    import stat
+    require(os.geteuid()==0 and (base.startswith('https://') or urllib.parse.urlsplit(base).hostname in ('localhost','127.0.0.1','::1')),
+            "远程卸载要求 HTTPS")
+    with node_home(DEFAULT,create=False,fresh=False) as home:
+        req=home/'state/retire.request'
+        fd=os.open(req,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,'rb') as f:
+            req.unlink()
+            require(stat.S_ISREG(os.fstat(fd).st_mode),"请求文件无效")
+            data=json.loads(f.read(512))
+        marker=json.loads((home/'.etcc-agent').read_text())
+        ticket=dict(id=data['id'],ticket=data['ticket'],machine_id=marker['machine'])
+    def notify(phase):
+        for attempt in range(3):
+            try:
+                payload=json.dumps(dict(ticket,phase=phase)).encode()
+                request=urllib.request.Request(base+'/agent/v1/retire',data=payload,headers={'Content-Type':'application/json'})
+                with urllib.request.urlopen(request,timeout=10) as response:
+                    require(json.load(response)['status']==phase,"卸载授权校验失败")
+                return
+            except OSError:
+                if attempt==2:raise
+                time.sleep(2)
+    notify("authorize")
+    try:
+        sys.argv=['node.py','uninstall','--yes','--dir',str(DEFAULT)]
+        main()
+    except BaseException:
+        notify("failed")
+        raise
+    notify("complete")
+
+
 def uninstall(root, marker, unit, legacy, yes, home=None):
     if home is None:
         home = root
+    trigger,helper,enabled=removal_units()
     link = startup_link()
     print("即将卸载节点并清空目录：",root, flush=True)
     if not yes:
@@ -132,6 +215,11 @@ def uninstall(root, marker, unit, legacy, yes, home=None):
     if unit:
         run("systemctl","stop",UNIT.name)
     cleanup_links((OLD_DATA if legacy else home) / "state")
+    if trigger.exists():
+        run("systemctl","disable","--now",trigger.name)
+    if enabled.is_symlink():enabled.unlink()
+    helper.unlink(missing_ok=True)
+    trigger.unlink(missing_ok=True)
     if unit:
         run("systemctl","disable",UNIT.name)
     # Also handle an interrupted removal with a dangling enablement link.
@@ -161,6 +249,48 @@ def uninstall(root, marker, unit, legacy, yes, home=None):
     print("节点已卸载，已删除",root)
 
 
+def stage_bundle(stage,assets):
+    # Use the verified installation directory, even when the caller is in /opt.
+    base=os.environ["ET_INSTALL_BASE"]
+    code=os.environ["ET_INSTALL_TOKEN"]
+    target=os.environ["ET_INSTALL_TARGET"]
+    digest=os.environ["ET_INSTALL_SHA"]
+    require(re.fullmatch(r"https?://[a-zA-Z0-9.:\[\]-]+(?:/[\w./~-]*)?",base)
+            and re.fullmatch(r"[a-zA-Z0-9_-]+",code)
+            and re.fullmatch(r"[a-z0-9_-]+",target)
+            and re.fullmatch(r"[a-f0-9]{64}",digest), "安装参数无效")
+    url=f"{base}/agent/v1/install/package?target={target}&sha256={digest}&token={code}"
+    archive=stage/'agent.tar.gz'
+    # Keep the pairing token out of curl's command line. Ignore external curlrc.
+    with archive.open("xb") as stream:
+        subprocess.run(["curl","-q","-fsSL","--retry","3","--config","-"],
+                       input=f'url = "{url}"\n',text=True,stdout=stream,check=True,timeout=600)
+    with archive.open("rb") as stream:
+        require(hashlib.file_digest(stream,"sha256").hexdigest()==digest,"节点包 SHA-256 校验失败")
+    unpack=stage/'unpack'
+    (unpack/'bin').mkdir(parents=True)
+    allowed={'agent.py','bin/easytier-agent','bin/easytier-core','bin/easytier-cli'}
+    with tarfile.open(archive,'r:gz') as tar:
+        for item in tar:
+            key=item.name.removeprefix('./').removeprefix('easytier-agent/')
+            if key not in allowed:continue
+            require(item.isfile() and 0<=item.size<=100*1024**2,"安装包文件不合法")
+            with tar.extractfile(item) as src,(unpack/key).open("xb") as dest:
+                shutil.copyfileobj(src,dest)
+    for name in ("node.py","uninstall.sh","agent.service","agent.py","ws.zip"):
+        (stage/name).write_bytes(base64.b64decode(assets[name],validate=True))
+
+
+def prepare_dir(path,mode,user=None):
+    path.mkdir(mode=mode,exist_ok=True)
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd,mode)
+        if user:os.fchown(fd,user.pw_uid,user.pw_gid)
+    finally:
+        os.close(fd)
+
+
 def install(root, marker, unit, legacy, stage, home=None):
     if home is None:
         with node_home(root, create=True, fresh=not unit and not legacy) as pinned:
@@ -174,6 +304,21 @@ def install(root, marker, unit, legacy, stage, home=None):
             re.fullmatch(r"[a-zA-Z0-9_-]+",token), "面板地址或配对码格式不正确")
     if legacy:
         require(not (home/"config").exists() and not (home/"state").exists(), "新旧状态目录冲突")
+    trigger,helper,_=removal_units()
+    code=stage/'agent.py' if (stage/'agent.py').is_file() else source/'agent.py'
+    ws=stage/'ws.zip' if (stage/'ws.zip').is_file() else source/'ws.zip'
+    compile(code.read_bytes(),'agent.py','exec')
+    if (stage/'node.py').exists():
+        require(ws.is_file(), "缺少 WebSocket 组件")
+        # The parent's /proc/self/fd path is not inherited by an isolated Python.
+        subprocess.run([sys.executable,"-I","-B","-c",
+                        "import sys;sys.path.insert(0,'ws.zip');import websockets.sync.client"],
+                       cwd=ws.parent,check=True)
+    if marker.get("machine") and os.environ.get("ET_INSTALL_ID"):
+        require(marker["machine"]==os.environ["ET_INSTALL_ID"],"此命令来自另一节点，请从原节点生成升级命令")
+    if os.environ.get("ET_INSTALL_ID"):marker['machine']=os.environ["ET_INSTALL_ID"]
+    require(not (home/'state/retire.request').exists(),"节点卸载处理中，取消升级")
+    if trigger.exists():run("systemctl","stop",trigger.name)
     if unit:
         run("systemctl","stop",UNIT.name)
     same_directory(root, home)
@@ -194,12 +339,12 @@ def install(root, marker, unit, legacy, stage, home=None):
             if empty.exists() and not any(empty.iterdir()):
                 empty.rmdir()
     for name in ("config","state"):
-        path = home/name
-        path.mkdir(exist_ok=True)
-        path.chmod(0o700)
-        os.chown(path,user.pw_uid,user.pw_gid)
-    (home/"bin").mkdir(mode=0o755,exist_ok=True)
-    (home/"bin").chmod(0o755)
+        prepare_dir(home/name,0o700,user)
+    prepare_dir(home/"bin",0o755)
+    prepare_dir(home/"updates",0o700,user)
+    # Manual installation selects the bundled version, keeping all user data.
+    for name in ("pending.json","trial.json","current.json"):
+        (home/"updates"/name).unlink(missing_ok=True)
     for binary in ("easytier-core","easytier-cli"):
         src = source/"bin"/binary
         if src.is_file():
@@ -209,16 +354,22 @@ def install(root, marker, unit, legacy, stage, home=None):
     python = home/"python3"
     python.unlink(missing_ok=True)
     python.symlink_to(sys.executable)
-    write(home/"agent.py",(source/"agent.py").read_bytes(),0o644)
+    write(home/"agent.py",code.read_bytes(),0o644)
+    if ws.is_file():write(home/"ws.zip",ws.read_bytes(),0o644)
+    supported=(stage/'node.py').is_file()
+    if supported:
+        register_removal(home,root,(stage/'node.py').read_bytes(),base)
     write(home/"bin"/NAME,f'#!/bin/sh\nexec "{root}/python3" -I -B "{root}/agent.py" "$@"\n',0o755)
     write(home/"uninstall.sh",(stage/"uninstall.sh").read_bytes(),0o700)
     write(home/"agent.env",f"""ET_PANEL_URL={base}
 ET_PANEL_PAIRING_CODE={token}
 ET_AGENT_STATE_DIR={root}/state
 ET_AGENT_CONFIG_DIR={root}/config
+ET_AGENT_UPDATE_DIR={root}/updates
 ET_EASYTIER_CORE_BIN={root}/bin/easytier-core
 ET_EASYTIER_CLI_BIN={root}/bin/easytier-cli
-ET_AGENT_POLL_INTERVAL=5
+ET_AGENT_POLL_INTERVAL=15
+ET_REMOTE_REMOVE={int(supported)}
 ET_AGENT_RPC_PORTAL=127.0.0.1:15888
 HOME={root}/state
 TMPDIR={root}/state
@@ -232,6 +383,10 @@ XDG_STATE_HOME={root}/state
     same_directory(root, home)
     write(UNIT,service,0o644)
     run("systemctl","daemon-reload")
+    if supported:
+        run("systemctl","enable","--now",trigger.name)
+        run("systemctl","is-active","--quiet",trigger.name)
+        run("systemctl","is-enabled","--quiet",trigger.name)
     run("systemctl","enable","--now",UNIT.name)
     run("systemctl","is-active","--quiet",UNIT.name)
     run("systemctl","is-enabled","--quiet",UNIT.name)
@@ -252,6 +407,7 @@ def node_home(root, *, create, fresh):
         root.mkdir(mode=0o700, exist_ok=True)
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         home = Path(f"/proc/self/fd/{fd}")
         info = os.fstat(fd)
         if info.st_uid != os.geteuid() or info.st_mode & 0o022:
@@ -260,7 +416,7 @@ def node_home(root, *, create, fresh):
             os.fchmod(fd, 0o700)
             require(not os.listdir(fd), f"节点目录内容已变更：{root}")
         same_directory(root, home)
-        for key in ("bin","state","config",".etcc-agent"):
+        for key in ("bin","state","config","updates",".etcc-agent"):
             require(not (home/key).is_symlink(),"节点目录中存在异常链接")
         yield home
     finally:
@@ -278,7 +434,7 @@ def node_directory(args, unit):
     return args.dir or (unit[0] if unit else DEFAULT)
 
 
-def main():
+def main(assets=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("operation", choices=["install","uninstall"])
     parser.add_argument("--dir", type=Path)
@@ -318,12 +474,19 @@ def main():
         verify_account(marker)
         if args.operation=="uninstall":
             uninstall(root,marker,unit,legacy,args.yes,home)
+        elif assets is not None:
+            with tempfile.TemporaryDirectory(prefix=".install-",dir=home) as work:
+                stage=Path(work)
+                stage_bundle(stage,assets)
+                same_directory(root,home)
+                install(root,marker,unit,legacy,stage,home)
         else:
             install(root,marker,unit,legacy,Path(os.environ["ET_STAGE"]),home)
 
 
 if __name__ == "__main__":
     try:
-        main()
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+        if len(sys.argv)==3 and sys.argv[1]=="remote":remote(sys.argv[2])
+        else:main(globals().get("INSTALL_ASSETS"))
+    except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as exc:
         raise SystemExit(f"节点操作未完成，请检查服务和安装目录：{exc}") from exc

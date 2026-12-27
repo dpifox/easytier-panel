@@ -1,5 +1,5 @@
 """Exercise native installation, upgrades, scoped network cleanup and uninstallation offline."""
-import hashlib
+import hashlib,shlex
 import json
 import os
 import sys
@@ -25,6 +25,7 @@ for row in catalog['packages']:
     assert hashlib.sha256(path.read_bytes()).hexdigest()==row['sha256']
     with tarfile.open(path) as tf:
         content=lambda file:tf.extractfile('easytier-agent/'+file).read()
+        assert content('ws.zip')==(ROOT/'agent/ws.zip').read_bytes()
         assert content('agent.py')==(ROOT/'agent/agent.py').read_bytes()
         assert content('systemd/easytier-agent.service').decode()==template
         m=json.loads(content('manifest.json'))
@@ -45,9 +46,11 @@ with tempfile.TemporaryDirectory() as tmp:
     (source/'agent.py').write_bytes((ROOT/'agent/agent.py').read_bytes())
     (stage/'uninstall.sh').write_text(agent_uninstaller())
     (stage/'agent.service').write_text(template)
+    for file in ('node.py','agent.py','ws.zip'):
+        (stage/file).write_bytes((ROOT/('scripts' if file=='node.py' else 'agent')/file).read_bytes())
     for name in ('agent','core','cli'):
         (source/'bin'/('easytier-'+name)).write_text(name)
-    os.environ.update(ET_INSTALL_BASE='https://example.test',ET_INSTALL_TOKEN='test_code')
+    os.environ.update(ET_INSTALL_BASE='https://example.test',ET_INSTALL_TOKEN='test_code',ET_INSTALL_ID='machine-1')
     commands=[]
     account=None
     key=str(uuid.uuid4())
@@ -62,7 +65,7 @@ with tempfile.TemporaryDirectory() as tmp:
         if args[:4]==('ip','-j','route','show'):
             return json.dumps([dict(metric=42760 if args[-1].startswith('10.1.') else 200,dev='et1')])
         return ''
-    with patch.object(node,'run',run),patch.object(node,'service_account',lambda:account),patch.object(os,'chown'),patch.object(node.grp,'getgrnam',side_effect=KeyError):
+    with patch.object(node,'run',run),patch.object(node,'service_account',lambda:account),patch.object(os,'fchown'),patch.object(node.grp,'getgrnam',side_effect=KeyError):
         marker=dict(path=str(root),format=1)
         node.install(root,marker,None,False,stage)
         assert node.managed_unit()==(root,False)
@@ -82,9 +85,25 @@ with tempfile.TemporaryDirectory() as tmp:
             assert variables[variable]==str(root/'state')
         assert variables['ET_AGENT_CONFIG_DIR']==str(root/'config')
         assert (root/'uninstall.sh').read_text()==agent_uninstaller()
+        trigger,helper,enabled=node.removal_units()
+        assert variables['ET_REMOTE_REMOVE']=='1' and variables['ET_AGENT_POLL_INTERVAL']=='15'
+        assert str(root/'state/retire.request') in trigger.read_text()
+        assert ('systemctl','enable','--now',trigger.name) in commands
+        command=shlex.split(helper.read_text().split('ExecStart=')[1].splitlines()[0])
+        assert command[-2:]==['remote','https://example.test'] and 'test_code' not in helper.read_text()
+        src=command[command.index('-c')+1]
+        compile(src,'remove-command','exec')
+        assert hashlib.sha256((root/'remove.py').read_bytes()).hexdigest() in src
+        (root/'state/agent.token').write_text('token')
         (root/'config/a.toml').write_text('keep')
         node.install(root,marker,node.managed_unit(),False,stage)
+        assert (root/'state/agent.token').read_text()=='token'
         assert (root/'config/a.toml').read_text()=='keep'
+        with patch.dict(os.environ,ET_INSTALL_ID='other-machine'):
+            try:node.install(root,marker,node.managed_unit(),False,stage)
+            except SystemExit:pass
+            else:raise AssertionError('wrong machine overwrote installation')
+        assert (root/'state/agent.token').read_text()=='token'
         state=root/'state/network-links'
         state.mkdir()
         record=state/(key+'.json')
@@ -98,6 +117,7 @@ with tempfile.TemporaryDirectory() as tmp:
              overlay_a_cidr=routes[0]['cidr'],overlay_b_cidr=routes[1]['cidr'],routes_added=routes)))
         (state/'ip_forward.baseline').write_text('0')
         node.uninstall(root,marker,node.managed_unit(),False,True)
+        assert not trigger.exists() and not helper.exists() and not enabled.is_symlink()
         assert not root.exists() and not node.UNIT.exists() and not account and not link.is_symlink()
         assert ('sysctl','-w','net.ipv4.ip_forward=0') in commands
         assert [c for c in commands if c[:2]==('nft','delete')]==[('nft','delete','table','inet',table)]

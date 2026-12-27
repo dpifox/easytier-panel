@@ -10,6 +10,7 @@ import re
 import secrets
 import select
 import socket
+import stat
 import shutil
 import sqlite3
 import subprocess
@@ -65,6 +66,25 @@ def setup(directory, values, settings, username, password):
         link.symlink_to("data/config.env")
 
 
+def check_data_tree(folder):
+    """Reject redirected writes, including nested cache and SQLite sidecar files."""
+    data=folder/"data"
+    if data.is_symlink():
+        raise SystemExit("数据目录不能使用软链接")
+    if not data.exists():return
+    def fail(exc):raise exc
+    for parent,dirs,files in os.walk(data,followlinks=False,onerror=fail):
+        for name in dirs+files:
+            item=Path(parent)/name
+            try:
+                info=item.lstat()
+            except FileNotFoundError:
+                continue  # A running panel may replace a temporary file.
+            require(not stat.S_ISLNK(info.st_mode) and
+                    (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink==1),
+                    f"数据目录存在外部链接或特殊文件，请核实 {item}")
+
+
 def safe_tree(folder):
     require(folder != Path("/") and folder != Path.home() and not folder.is_mount(),
             "请为面板使用独立的子目录，不能选根目录、主目录或挂载点")
@@ -100,7 +120,9 @@ def runtime_env(folder):
     # The database and package paths follow the open working directory, even during removal.
     return dict(PATH="/usr/local/bin:/usr/bin:/bin", LANG="C.UTF-8", HOME=str(folder/"data"),
                 TMPDIR=str(folder/"data/tmp"), SQLITE_TMPDIR=str(folder/"data/tmp"),
-                XDG_CACHE_HOME="data/tmp", ET_DIRECTORY=str(folder), ET_NATIVE="1",
+                XDG_CACHE_HOME=str(folder/"data/tmp"), XDG_STATE_HOME=str(folder/"data"),
+                XDG_CONFIG_HOME=str(folder/"data"),XDG_DATA_HOME=str(folder/"data"),
+                ET_DIRECTORY=str(folder), ET_NATIVE="1",
                 ET_CONFIG="data/config.env", DATABASE_PATH="data/data.db",
                 BACKUP_DIR="data/backups", AGENT_PACKAGES_DIR="data/packages/agent")
 
@@ -188,6 +210,7 @@ def service_main():
     address=os.environ.get("NOTIFY_SOCKET")
     require(address, "请通过 systemd 或 start.sh 启动服务")
     safe_tree(ROOT)
+    check_data_tree(ROOT)
     os.environ.clear()
     os.environ.update(runtime_env(ROOT),ET_SERVICE_LINK=str(service.link),ET_SERVICE_UNIT=str(service.unit))
     data=ROOT/"data"
@@ -261,6 +284,7 @@ def old_service(folder, kind, instance, removed):
                 unit.unlink(missing_ok=True)
             subprocess.run(["systemctl","daemon-reload"],check=True)
         if os.geteuid()==0:
+            check_data_tree(folder)
             subprocess.run(["chown","-hR","0:0",str(folder/"data")],check=True)
 
 
@@ -341,7 +365,7 @@ def options(args, old):
     return settings,name,password
 
 
-def install(folder,args):
+def install(folder,args,folder_fd):
     fresh = args.op=="install"
     kind, instance = "native", None
     if fresh:
@@ -362,8 +386,8 @@ def install(folder,args):
     settings,name,password = options(args,old)
     if fresh:
         if os.geteuid()==0:
-            os.chown(folder,0,0)
-        folder.chmod(0o700)
+            os.fchown(folder_fd,0,0)
+        os.fchmod(folder_fd,0o700)
     with tempfile.TemporaryDirectory(dir=folder,prefix=".install-") as work:
         stage = Path(work)
         stage_files(stage,folder,args,settings["PANEL_DOMAIN"])
@@ -375,7 +399,7 @@ def install(folder,args):
             subprocess.run([sys.executable,"-I","-B",stage/"scripts/backup-db.py"],env=runtime_env(folder),cwd=folder,check=True)
             setup(folder,old,settings,name,password)
         if not fresh:
-            folder.chmod(0o700)
+            os.fchmod(folder_fd,0o700)
         if previous_service and not service:
             previous_service.remove()
         meta=dict(format=FORMAT,path=str(folder),service=service.name if service else None)
@@ -438,17 +462,23 @@ def main():
         require(not any(folder.is_relative_to(ROOT/part) for part in FILES if (ROOT/part).is_dir()),
                 "不能安装在程序源文件子目录中")
         if args.op=="install":
+            require(str(folder) not in ("/opt","/etc","/home","/root","/usr","/srv","/var","/tmp","/run")
+                    and folder!=Path.cwd() and folder not in Path.cwd().parents,
+                    "请选择独立的面板子目录，不能将当前目录、上级目录或系统公共目录作为安装目录")
             folder.mkdir(mode=0o700,parents=True,exist_ok=True)
     else:
         require(not args.dir and not args.no_autostart,"请在已安装的面板目录执行，启停和卸载不接受安装参数")
         folder = ROOT
     print("面板安装目录：",folder,flush=True)
     safe_tree(folder)
-    fd = os.open(folder,os.O_RDONLY|os.O_DIRECTORY)
+    fd = os.open(folder,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
     try:
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        require(os.path.samestat(os.fstat(fd),folder.lstat()), "安装目录已变更")
+        if args.op in ("upgrade","start"):
+            check_data_tree(folder)
         if args.op in ("install","upgrade"):
-            install(folder,args)
+            install(folder,args,fd)
         else:
             kind,instance=installation(folder)
             require(kind=="native","请先从新版发行包执行升级")

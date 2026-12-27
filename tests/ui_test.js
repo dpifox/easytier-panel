@@ -1,16 +1,17 @@
 /* Execute the production renderer against the live integration-test API in Node. */
 const fs = require("node:fs"), vm = require("node:vm"), assert = require('node:assert/strict');
 const source=fs.readFileSync(__dirname+'/../app/static/app.js','utf8');
+const events={};
 const app={innerHTML:''}, root={dataset:{}};
 const context = {
-  document:{querySelector:s=>s==='#app'?app:null,documentElement:root,addEventListener(){}},
+  document:{querySelector:s=>s==='#app'?app:null,documentElement:root,addEventListener(k,fn){events[k]=fn}},
   window:{addEventListener(){}},location:{hash:''},localStorage:{getItem:()=>''},
   matchMedia:()=>({matches:false}),setTimeout:()=>0,clearTimeout(){},
   fetch:(url,opts)=>fetch(process.env.TEST_BASE+url,opts), Headers,FormData,console
 };
 vm.createContext(context);
 vm.runInContext(source.slice(0,source.lastIndexOf('(async()=>{'))+
-  '\nthis.ui={reload,state,authView,quotaModal,defaults}',context);
+  '\nthis.ui={reload,state,authView,quotaModal,defaults,nodeList,nodeDetail}',context);
 const {state,authView,reload,defaults}=context.ui;
 (async()=>{
   state.token=process.env.TEST_TOKEN;
@@ -36,7 +37,62 @@ const {state,authView,reload,defaults}=context.ui;
     assert.equal(stack.length,0,hash);
   }
   await check('home','流量排行');
+  const version=(await (await fetch(process.env.TEST_BASE+'/health')).json()).version;
+  assert.equal(version,fs.readFileSync(__dirname+'/../VERSION','utf8').split(/\s+/)[3].slice(1));
+  assert(app.innerHTML.includes('主控版本 v'+version));
+  state.panelVersion='0.0.1';
+  await check('settings','主控版本 v'+version);
+  await check('nodes','Agent <b>v0.9.0</b>');
+  assert(app.innerHTML.includes('Core <b>v2.6.4</b>'));
   const m=state.machines[0].id,n=state.networks[0].id;
+  await check('nodes/'+m+'/details','v2.6.4-8428a89d');
+  assert(app.innerHTML.includes('EasyTier CLI 版本</dt><dd>v2.6.3'));
+  const original=state.machines[0];
+  assert(!/delete-node|uninstall-link/.test(app.innerHTML));
+  assert.match(app.innerHTML,/命令记录<\/a><a [^>]+>其他<\/a>/);
+  await check('nodes/'+m+'/other','删除节点');
+  assert.match(app.innerHTML,/data-action="uninstall-link"/);
+  assert(!context.ui.nodeList().includes('delete-node'));
+  assert(context.ui.nodeList().includes('安装/更新'));
+  const click=action=>events.click({target:{closest:()=>({dataset:{action,id:m}})}});
+  let modal,post;
+  vm.runInContext("showModal=(title,body)=>capture(body);toast=()=>{};",Object.assign(context,{capture:html=>modal=html}));
+  await click('install-link');
+  assert(modal.includes('手动升级')&&!modal.includes('upgrade-agent'));
+  state.machines[0]={...original,can_upgrade:1,agent_version:version};
+  await click('install-link');
+  assert(modal.includes('upgrade-agent')&&modal.includes('manual-install'));
+  const fetchReal=context.fetch;
+  context.fetch=async(url,opts)=>{post=[url,JSON.parse(opts.body)];return {ok:true,text:async()=>'{}'}};
+  context.confirm=()=>false;
+  await click('upgrade-agent');
+  assert(!post);
+  context.confirm=()=>true;
+  await click('upgrade-agent');
+  assert.deepEqual(post,['/api/machines/'+m+'/actions',{action:'upgrade_agent',version}]);
+  assert.equal(context.location.hash,'nodes/'+m+'/activity');
+  context.fetch=fetchReal;
+  state.me.role='operator';
+  await click('install-link');
+  assert(!modal.includes('upgrade-agent')&&modal.includes('manual-install'));
+  assert(!context.ui.nodeDetail(original,'other').includes('delete-node'));
+  state.me.role='viewer';
+  assert(!/delete-node|uninstall-link|install-link|>其他</.test(context.ui.nodeDetail(original,'other')));
+  state.me.role='owner';
+  console.log('NODE ACTION PLACEMENT, LEGACY PROMPT, UPGRADE CONFIRMATION AND ROLES PASSED');
+  state.machines[0]={...original,agent_status:'offline'};
+  assert(context.ui.nodeList().includes('上次上报'));
+  assert(context.ui.nodeDetail(state.machines[0],'details').includes('上次心跳'));
+  state.machines[0]={...original,agent_status:'unpaired'};
+  assert(!context.ui.nodeList().includes('v0.9.0'));
+  assert(!context.ui.nodeDetail(state.machines[0],'details').includes('v2.6.4'));
+  state.machines[0]={...original,agent_status:'paired',agent_version:'v1.0.0'};
+  assert(context.ui.nodeList().includes('Agent <b>v1.0.0</b>')&&context.ui.nodeList().includes('等待心跳'));
+  state.machines[0]={...original,agent_version:'<test>',core_version:'',cli_version:null};
+  assert(context.ui.nodeList().includes('&lt;test&gt;')&&!context.ui.nodeList().includes('<test>'));
+  assert(context.ui.nodeList().includes('未上报'));
+  state.machines[0]=original;
+  console.log('VERSION DISPLAY, REFRESH, OFFLINE, PAIRING AND ESCAPING PASSED');
   const i=state.instances.find(x=>x.network_id===n).id;
   for(const theme of ['light','dark']){
     root.dataset.theme=theme;
@@ -46,7 +102,7 @@ const {state,authView,reload,defaults}=context.ui;
       ['networks/'+n+'/lans','添加网段'],['networks/'+n+'/links','新建方案'],['networks/'+n+'/topology','网络拓扑'],
       ['networks/'+n+'/instance/'+i,'configBuilder'],['networks/'+n+'/instance/'+i+'/traffic','Peer 连接'],
       ['traffic','节点总量'],['settings','界面名称'],['settings/access','本地监听端口'],['networks/topology','全部网段'],['networks/topology/'+n,'全部网段'],['settings/account','更新密码'],
-      ['settings/packages','runtimeForm'],['settings/storage','cleanup_percent'],['settings/users','添加成员'],
+      ['settings/communication','communicationForm'],['settings/packages','runtimeForm'],['settings/storage','cleanup_percent'],['settings/users','添加成员'],
       ['settings/labels','labelsForm']
     ])await check(hash,needle);
     state.labels={brand:'A < B',nodes:'设备管理'};

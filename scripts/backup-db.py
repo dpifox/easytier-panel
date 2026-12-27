@@ -6,9 +6,23 @@ import sqlite3
 import sys
 from pathlib import Path
 
-source = Path(os.environ.get("DATABASE_PATH", Path(__file__).resolve().parents[1]/"data/data.db"))
-backup_dir = Path(os.environ.get("BACKUP_DIR", source.parent/"backups"))
 root = Path(__file__).resolve().parent
+# An installed copy must never pick up a calling shell's backup settings.
+if (root.parent/".etcc").is_file() or os.environ.get("ET_NATIVE")=="1":
+    base=root.parent if (root.parent/".etcc").is_file() else Path.cwd()
+    if not (base/".etcc").is_file():
+        raise SystemExit("找不到面板安装标记")
+    data=base/"data"
+    source=data/"data.db"
+    backup_dir=data/"backups"
+    for path in (data,source,backup_dir,data/"tmp",data/"data.db-wal",data/"data.db-shm",data/"data.db-journal"):
+        if path.is_symlink() or (path.is_file() and path.stat().st_nlink>1):
+            raise SystemExit(f"备份路径存在异常链接 {path}")
+    os.environ["SQLITE_TMPDIR"]=str(data/"tmp")
+    os.umask(0o077)
+else:
+    source=Path(os.environ.get("DATABASE_PATH",root.parent/"data/data.db"))
+    backup_dir=Path(os.environ.get("BACKUP_DIR",source.parent/"backups"))
 sys.path.insert(0, str((root if (root/"app").is_dir() else root.parent)/"app"))
 import policy
 if not source.exists():

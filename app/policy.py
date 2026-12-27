@@ -7,7 +7,7 @@ import threading
 
 MIB = 1024 ** 2
 CLEAN_LOCK = threading.Lock()
-LABELS = set("brand welcome access home nodes networks topology traffic settings users packages storage labels account bind config lans links quota activity monitor overview online incoming outgoing total install createNetwork createNode details events".split())
+LABELS = set("brand welcome access home nodes networks topology traffic communication settings users packages storage labels account bind config lans links quota activity monitor overview online incoming outgoing total install createNetwork createNode details events".split())
 # default, minimum, maximum
 BOUNDS = {
     "database_mb": (int(os.getenv("DATABASE_MAX_SIZE_MB", "512")), 64, 8192),

@@ -1,6 +1,7 @@
 from pathlib import Path
 #!/usr/bin/env python3
 """End-to-end smoke test for the dependency-free deployment package."""
+import base64
 import hashlib
 import importlib.util
 import json
@@ -201,12 +202,13 @@ def main():
             assert status == 200, link
             token_value = link["install_url"].split("token=",1)[1]
             status, _, script = call(base,"/install.sh?token="+token_value)
-            assert status == 200 and b"sha256sum -c" in script
+            assert status == 200 and b'hashlib.file_digest' in script and b'mktemp -d' not in script
+            assets=json.loads(script.split(b"\nINSTALL_ASSETS=",1)[1].splitlines()[0])
             status, _, removal = call(base,"/uninstall.sh")
             assert call(base,"/api/agent-uninstall")[0]==401
             assert link["uninstall_url"]==base+"/uninstall.sh"
             assert call(base,"/api/agent-uninstall",token=owner)[2]["command"]=="curl -fsSL '"+base+"/uninstall.sh' | sudo bash"
-            assert status==200 and removal in script and token_value.encode() not in removal
+            assert status==200 and base64.b64decode(assets["uninstall.sh"])==removal and token_value.encode() not in removal
             assert b"ETCC_AGENT" in removal and b"config" in removal
             subprocess.run(["bash","-n"],input=removal,check=True)
             pathlib.Path(temp,"install.sh").write_bytes(script)

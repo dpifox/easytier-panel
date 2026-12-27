@@ -93,7 +93,7 @@ def start(cfg):
     home.mkdir(exist_ok=True,mode=0o700)
     # Keep Caddy's writable paths tied to its working directory even during deletion.
     local="/proc/self/cwd" if os.getenv("ET_NATIVE")=="1" else str(home)
-    env=dict(HOME=local,TMPDIR=local,XDG_CACHE_HOME=local,XDG_DATA_HOME=local,XDG_CONFIG_HOME=local,
+    env=dict(HOME=local,TMPDIR=local,XDG_CACHE_HOME=local,XDG_DATA_HOME=local,XDG_CONFIG_HOME=local,XDG_STATE_HOME=local,
              PATH=os.environ.get('PATH','/usr/bin:/bin'),PANEL_DOMAIN=cfg['PANEL_DOMAIN'],BIND_ADDR=cfg['BIND_ADDR'])
     proxy=subprocess.Popen([binary,'run','--config',str(root/'deploy/Caddyfile'),'--adapter','caddyfile'],env=env,cwd=home)
     time.sleep(1)

@@ -2,12 +2,13 @@ const $ = (s, r=document) => r.querySelector(s);
 const $$ = (s, r=document) => [...r.querySelectorAll(s)];
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt = n => { n=Number(n||0); const u=['B','KiB','MiB','GiB','TiB']; let i=0; while(n>=1024&&i<u.length-1){n/=1024;i++} return `${n.toFixed(i?1:0)} ${u[i]}`; };
-const state = {token:localStorage.getItem('etcc_token')||'',me:null,setup:false,networks:[],machines:[],packages:[],instances:[],selectedNetwork:'',selectedInstance:'',topology:[],lanSegments:[],networkLinks:[],traffic:[],peers:[],users:[],storage:null,runtime:null,usage:[],labels:{}};
+const state = {token:localStorage.getItem('etcc_token')||'',me:null,panelVersion:"",setup:false,networks:[],machines:[],packages:[],instances:[],selectedNetwork:'',selectedInstance:'',topology:[],lanSegments:[],networkLinks:[],traffic:[],peers:[],users:[],storage:null,runtime:null,usage:[],labels:{}};
 async function api(path, opts={}){
   const headers = new Headers(opts.headers||{}); if(state.token) headers.set('Authorization',`Bearer ${state.token}`);
   if(opts.body && !(opts.body instanceof FormData) && !headers.has('Content-Type')) headers.set('Content-Type','application/json');
   const res=await fetch(path,{...opts,headers}); const text=await res.text(); let data={}; try{data=text?JSON.parse(text):{}}catch{}
   if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), {status: res.status});
+  if(path==='/api/machines')state.panelVersion=res.headers.get('X-ETCC-Version')||state.panelVersion;
   return data;
 }
 function toast(msg, error=false){ const el=document.createElement('div'); el.className='toast'+(error?' error':''); el.textContent=msg; ($('dialog[open]')||document.body).append(el); setTimeout(()=>el.remove(),4200); }
@@ -52,7 +53,7 @@ function renderPackages() {
   const upload = canUpload ? `<details class="package-upload">
     <summary>上传自定义 Agent 包</summary>
     <form id="packageForm" class="form-grid">
-      <div class="field"><label for="packageVersion">包版本（与 manifest.json 一致）</label><input id="packageVersion" name="version" value="0.13.0" required></div>
+      <div class="field"><label for="packageVersion">包版本（与 manifest.json 一致）</label><input id="packageVersion" name="version" value="1.0.2" required></div>
       <div class="field"><label for="packageArch">目标架构</label><select id="packageArch" name="target">
         ${Object.entries(architectureNames).map(([target, label]) => `<option value="${target}">${label}</option>`).join('')}
       </select></div>
@@ -276,7 +277,7 @@ function renderConfig(){
  <label class="field">连接对端 Peer · 每行一个<textarea rows="3" name="peers" placeholder="udp://server.example.com:24399"></textarea></label>
  <label class="check-item span2"><input type="checkbox" name="disable_p2p" checked> 禁用 P2P 直连</label>
  </fieldset>
- <div id="proFields" hidden><p class="hint">完整配置可直接在下方修改。包含高级字段时会保留专家模式。</p><details class="config-builder"><summary><b>模块化配置模板</b><span class="muted">　网络身份、Peer、监听器、子网代理、P2P、VPN Portal</span></summary><form id="configBuilder" class="form-grid" style="margin-top:16px"><div class="field"><label>EasyTier 网络名称</label><input name="network_name" value="${esc(net?.network_name||'')}" required></div><div class="field"><label>网络密钥（可选）</label><input name="network_secret" type="password" autocomplete="new-password" placeholder="留空表示不在此处设置"></div><div class="field"><label>节点主机名</label><input name="hostname" value="${esc(selected.instance_name)}" placeholder="例如：office-gateway"></div><div class="field"><label>虚拟 IPv4 / CIDR</label><input name="ipv4" value="${esc(selected.virtual_ipv4)}" placeholder="例如：10.144.144.10/24"></div><details class="span2"><summary>接口与传输</summary><div class="form-grid"><div class="field"><label>虚拟 IPv6 / CIDR</label><input name="ipv6" placeholder="例如：fd00:2021::10/64"></div><div class="field"><label>IPv6 监听器</label><input name="ipv6_listener" placeholder="tcp://[::]:11010"></div><div class="field"><label>MTU</label><input name="mtu" type="number" min="576" max="9000" value="1380"></div><div class="field"><label>默认协议</label><select name="default_protocol"><option value="udp">UDP</option><option value="tcp">TCP</option></select></div><div class="field"><label>TUN 设备名称</label><input name="dev_name" placeholder="例如：et-office-a"></div></div></details><details class="span2"><summary>连接与监听</summary><div class="form-grid"><div class="field span2"><label>初始 Peer（每行一个 URI；可用 URI | Peer 公钥）</label><textarea name="peers" rows="3" placeholder="tcp://peer.example.com:11010\nudp://1.2.3.4:11010"></textarea></div><div class="field span2"><label>监听地址（每行一个 URI）</label><textarea name="listeners" rows="2" placeholder="tcp://0.0.0.0:11010\nudp://0.0.0.0:11010"></textarea></div></div></details><details class="span2"><summary>子网与路由</summary><div class="form-grid"><div class="field span2"><label>LAN 子网代理（每行 CIDR 或 CIDR,mapped_CIDR）</label><textarea name="proxy_networks" rows="2" placeholder="192.168.10.0/24\n192.168.20.0/24,10.20.0.0/24"></textarea></div><div class="field"><label>静态路由（每行一个 IPv4 CIDR）</label><textarea name="routes" rows="2" placeholder="10.30.0.0/16"></textarea></div><div class="field"><label>出口节点（每行一个 IP）</label><textarea name="exit_nodes" rows="2" placeholder="10.144.144.1"></textarea></div></div></details><details class="span2"><summary>穿透与代理</summary><div class="form-grid"><div class="field"><label>STUN 服务器（每行一个地址）</label><textarea name="stun_servers" rows="2" placeholder="stun.example.com:3478"></textarea></div><div class="field"><label>TCP STUN 服务器</label><textarea name="tcp_stun_servers" rows="2"></textarea></div><div class="field"><label>SOCKS5 代理 URL</label><input name="socks5_proxy" placeholder="socks5://127.0.0.1:1080"></div><div class="field"><label>映射监听地址</label><textarea name="mapped_listeners" rows="2" placeholder="tcp://203.0.113.10:11010"></textarea></div><div class="field"><label>Relay 网络白名单</label><input name="relay_network_whitelist" placeholder="* 或 network-a network-b"></div><div class="field"><label>SOCKS5 服务端端口</label><input name="socks5_server_port" type="number" min="1" max="65535" placeholder="1080"></div><div class="field"><label>多线程数量</label><input name="multi_thread_count" type="number" min="1" max="256" placeholder="留空使用默认值"></div><div class="field"><label>Socket Mark（Linux）</label><input name="socket_mark" type="number" min="0" max="4294967295" placeholder="可选"></div></div></details><details class="span2"><summary>VPN Portal</summary><div class="form-grid"><div class="field"><label>VPN Portal WireGuard 监听</label><input name="vpn_wireguard_listen" placeholder="0.0.0.0:11011"></div><label class="field">客户端网段（启用 VPN Portal 时必填）<input name="vpn_client_cidr" placeholder="10.11.0.0/24"></label><div class="field"><label>VPN Portal 私钥（可选）</label><input name="vpn_private_key" type="password"></div><div class="field span2"><label>VPN Portal 客户端（每行 name=IPv4/CIDR）</label><textarea name="vpn_clients" rows="2" placeholder="alice=10.11.0.2/24"></textarea></div></div></details><details class="span2"><summary>高级开关</summary><div class="form-grid"><div class="field span2"><label>高级开关</label><div class="check-grid">${[['dhcp','DHCP 自动分配',!selected.virtual_ipv4],['enable_manual_routes','启用手动路由',false],['enable_encryption','启用加密',true],['disable_ipv6','禁用 IPv6',false],['latency_first','延迟优先',false],['enable_exit_node','启用出口节点',false],['no_tun','不创建 TUN',false],['use_smoltcp','使用 smoltcp',false],['bind_device','绑定出站网卡',true],['multi_thread','多线程运行时',true],['disable_p2p','禁用普通 P2P',false],['p2p_only','仅 P2P，不允许 Relay',false],['lazy_p2p','按需建立 P2P',false],['need_p2p','要求其他节点主动连接',false],['disable_tcp_hole_punching','禁用 TCP 打洞',false],['disable_udp_hole_punching','禁用 UDP 打洞',false],['disable_sym_hole_punching','禁用对称 NAT 打洞',false],['disable_upnp','禁用 UPnP',false],['enable_udp_fec','启用 UDP FEC',false],['enable_udp_fec_kcp','KCP 使用 UDP FEC',false],['enable_udp_fec_quic','QUIC 使用 UDP FEC',false],['relay_all_peer_rpc','转发所有 Peer RPC',false],['enable_kcp_proxy','启用 KCP 代理',false],['disable_kcp_input','禁用 KCP 输入',false],['enable_quic_proxy','启用 QUIC 代理',false],['disable_quic_input','禁用 QUIC 输入',false],['proxy_forward_by_system','使用系统内核转发子网代理',false]].map(([n,l,d])=>`<label class="check-item"><input type="checkbox" name="${n}" ${d?'checked':''}> ${l}</label>`).join('')}</div></div></div></details><div class="form-actions span2"><button class="btn" type="submit">生成配置并预览</button></div></form><p class="hint">向导使用默认值，不回填已有 TOML。生成操作会替换下方 TOML 编辑器内容。DNS、ACL、Secure Mode、端口转发、托管凭据等更高级配置请在专家模式中编辑。最终配置仍由目标主机上的 easytier-core --check-config 校验。</p></details><details><summary>P2P 快捷设置</summary><div class="form-grid"><div class="field"><label>P2P 模式</label><select id="p2pMode"><option value="auto">自动 P2P / Relay</option><option value="disabled">禁用普通 P2P</option><option value="only">仅 P2P（不允许 Relay）</option></select></div><div class="field"><label>TCP 打洞</label><select id="tcpPunch"><option value="false">允许</option><option value="true">禁止</option></select></div><div class="field"><label>UDP 打洞</label><select id="udpPunch"><option value="false">允许</option><option value="true">禁止</option></select></div><div class="field" style="align-content:end"><button class="btn secondary" data-action="apply-p2p" type="button">应用到 TOML</button></div></div></details><div class="field"><label>EasyTier TOML 编辑器</label><textarea id="configText" class="code-editor" spellcheck="false" placeholder="# TOML 专家模式：可直接编辑 EasyTier 完整配置"></textarea></div></div>
+ <div id="proFields" hidden><p class="hint">完整配置可直接在下方修改。包含高级字段时会保留专家模式。</p><details class="config-builder"><summary><b>模块化配置模板</b><span class="muted">　网络身份、Peer、监听器、子网代理、P2P、VPN Portal</span></summary><form id="configBuilder" class="form-grid" style="margin-top:16px"><div class="field"><label>EasyTier 网络名称</label><input name="network_name" value="${esc(net?.network_name||'')}" required></div><div class="field"><label>网络密钥（可选）</label><input name="network_secret" type="password" autocomplete="new-password" placeholder="留空表示不在此处设置"></div><div class="field"><label>节点主机名</label><input name="hostname" value="${esc(selected.instance_name)}" placeholder="例如：office-gateway"></div><div class="field"><label>虚拟 IPv4 / CIDR</label><input name="ipv4" value="${esc(selected.virtual_ipv4)}" placeholder="例如：10.144.144.10/24"></div><details class="span2"><summary>接口与传输</summary><div class="form-grid"><div class="field"><label>虚拟 IPv6 / CIDR</label><input name="ipv6" placeholder="例如：fd00:2021::10/64"></div><div class="field"><label>IPv6 监听器</label><input name="ipv6_listener" placeholder="tcp://[::]:11010"></div><div class="field"><label>MTU</label><input name="mtu" type="number" min="576" max="9000" value="1380"></div><div class="field"><label>默认协议</label><select name="default_protocol"><option value="udp">UDP</option><option value="tcp">TCP</option></select></div><div class="field"><label>TUN 设备名称</label><input name="dev_name" placeholder="例如：et-office-a"></div></div></details><details class="span2"><summary>连接与监听</summary><div class="form-grid"><div class="field span2"><label>初始 Peer（每行一个 URI；可用 URI | Peer 公钥）</label><textarea name="peers" rows="3" placeholder="tcp://peer.example.com:11010\nudp://1.2.3.4:11010"></textarea></div><div class="field span2"><label>监听地址（每行一个 URI）</label><textarea name="listeners" rows="2" placeholder="tcp://0.0.0.0:11010\nudp://0.0.0.0:11010"></textarea></div></div></details><details class="span2"><summary>子网与路由</summary><div class="form-grid"><div class="field span2"><label>LAN 子网代理（每行 CIDR 或 CIDR,mapped_CIDR）</label><textarea name="proxy_networks" rows="2" placeholder="192.168.10.0/24\n192.168.20.0/24,10.20.0.0/24"></textarea></div><div class="field"><label>静态路由（每行一个 IPv4 CIDR）</label><textarea name="routes" rows="2" placeholder="10.30.0.0/16"></textarea></div><div class="field"><label>出口节点（每行一个 IP）</label><textarea name="exit_nodes" rows="2" placeholder="10.144.144.1"></textarea></div></div></details><details class="span2"><summary>穿透与代理</summary><div class="form-grid"><div class="field"><label>STUN 服务器（每行一个地址）</label><textarea name="stun_servers" rows="2" placeholder="stun.example.com:3478"></textarea></div><div class="field"><label>TCP STUN 服务器</label><textarea name="tcp_stun_servers" rows="2"></textarea></div><div class="field"><label>SOCKS5 代理 URL</label><input name="socks5_proxy" placeholder="socks5://127.0.0.1:1080"></div><div class="field"><label>映射监听地址</label><textarea name="mapped_listeners" rows="2" placeholder="tcp://203.0.113.10:11010"></textarea></div><div class="field"><label>Relay 网络白名单</label><input name="relay_network_whitelist" placeholder="* 或 network-a network-b"></div><div class="field"><label>SOCKS5 服务端端口</label><input name="socks5_server_port" type="number" min="1" max="65535" placeholder="1080"></div><div class="field"><label>多线程数量</label><input name="multi_thread_count" type="number" min="1" max="256" placeholder="留空使用默认值"></div><div class="field"><label>Socket Mark（Linux）</label><input name="socket_mark" type="number" min="0" max="4294967295" placeholder="可选"></div></div></details><details class="span2"><summary>VPN Portal</summary><div class="form-grid"><div class="field"><label>VPN Portal WireGuard 监听</label><input name="vpn_wireguard_listen" placeholder="0.0.0.0:11011"></div><label class="field">客户端网段（启用 VPN Portal 时必填）<input name="vpn_client_cidr" placeholder="10.11.0.1/24"></label><div class="field"><label>VPN Portal 私钥（可选）</label><input name="vpn_private_key" type="password"></div><div class="field span2"><label>VPN Portal 客户端（每行 name=IPv4/CIDR）</label><textarea name="vpn_clients" rows="2" placeholder="alice=10.11.0.2/24"></textarea></div></div></details><details class="span2"><summary>高级开关</summary><div class="form-grid"><div class="field span2"><label>高级开关</label><div class="check-grid">${[['dhcp','DHCP 自动分配',!selected.virtual_ipv4],['enable_manual_routes','启用手动路由',false],['enable_encryption','启用加密',true],['disable_ipv6','禁用 IPv6',false],['latency_first','延迟优先',false],['enable_exit_node','启用出口节点',false],['no_tun','不创建 TUN',false],['use_smoltcp','使用 smoltcp',false],['bind_device','绑定出站网卡',true],['multi_thread','多线程运行时',true],['disable_p2p','禁用普通 P2P',false],['p2p_only','仅 P2P，不允许 Relay',false],['lazy_p2p','按需建立 P2P',false],['need_p2p','要求其他节点主动连接',false],['disable_tcp_hole_punching','禁用 TCP 打洞',false],['disable_udp_hole_punching','禁用 UDP 打洞',false],['disable_sym_hole_punching','禁用对称 NAT 打洞',false],['disable_upnp','禁用 UPnP',false],['enable_udp_fec','启用 UDP FEC',false],['enable_udp_fec_kcp','KCP 使用 UDP FEC',false],['enable_udp_fec_quic','QUIC 使用 UDP FEC',false],['relay_all_peer_rpc','转发所有 Peer RPC',false],['enable_kcp_proxy','启用 KCP 代理',false],['disable_kcp_input','禁用 KCP 输入',false],['enable_quic_proxy','启用 QUIC 代理',false],['disable_quic_input','禁用 QUIC 输入',false],['proxy_forward_by_system','使用系统内核转发子网代理',false]].map(([n,l,d])=>`<label class="check-item"><input type="checkbox" name="${n}" ${d?'checked':''}> ${l}</label>`).join('')}</div></div></div></details><div class="form-actions span2"><button class="btn" type="submit">生成配置并预览</button></div></form><p class="hint">向导使用默认值，不回填已有 TOML。生成操作会替换下方 TOML 编辑器内容。DNS、ACL、Secure Mode、端口转发、托管凭据等更高级配置请在专家模式中编辑。最终配置仍由目标主机上的 easytier-core --check-config 校验。</p></details><details><summary>P2P 快捷设置</summary><div class="form-grid"><div class="field"><label>P2P 模式</label><select id="p2pMode"><option value="auto">自动 P2P / Relay</option><option value="disabled">禁用普通 P2P</option><option value="only">仅 P2P（不允许 Relay）</option></select></div><div class="field"><label>TCP 打洞</label><select id="tcpPunch"><option value="false">允许</option><option value="true">禁止</option></select></div><div class="field"><label>UDP 打洞</label><select id="udpPunch"><option value="false">允许</option><option value="true">禁止</option></select></div><div class="field" style="align-content:end"><button class="btn secondary" data-action="apply-p2p" type="button">应用到 TOML</button></div></div></details><div class="field"><label>EasyTier TOML 编辑器</label><textarea id="configText" class="code-editor" spellcheck="false" placeholder="# TOML 专家模式：可直接编辑 EasyTier 完整配置"></textarea></div></div>
  <p class="hint">保存后自动下发。重启共享 Core 时，本机其他网络会短暂重连。</p>
  <div class="modal-actions">
  <button class="btn secondary" data-action="force-config" disabled>强制下发并启动</button>
@@ -461,7 +462,7 @@ function setTomlFlag(text,key,value){
 
 const defaults = {
   brand:'EasyTier',welcome:'欢迎回来',home:'概览',nodes:'节点管理',networks:'主网络',traffic:'流量统计',
-  settings:'系统设置',access:'访问与域名',users:'团队成员',packages:'安装包与更新',storage:'存储与清理',labels:'界面名称',account:'个人账户',
+  settings:'系统设置',communication:'节点通信设置',access:'访问与域名',users:'团队成员',packages:'安装包与更新',storage:'存储与清理',labels:'界面名称',account:'个人账户',
   bind:'绑定节点',config:'节点配置',lans:'内网网段',links:'网络互通',quota:'流量配额',activity:'命令记录',
   topology:'网络拓扑',overview:'网络概况',online:'在线节点',incoming:'累计接收',outgoing:'累计发送',
   total:'累计流量',install:'安装节点',createNetwork:'新建网络',createNode:'添加节点',details:'基本信息',
@@ -549,13 +550,33 @@ function plot(samples,rate=false){
   samples.map((s,j)=>[rx,tx].map((k,i)=>`<rect x="${78+(j+.15+i*.37)*step}" width="${step*.31}" rx="3" height="${s[k]*166/max}" y="${188-s[k]*166/max}" fill="${i?'var(--green)':'var(--blue)'}"><title>${stamp(s)} · ${fmtY(s[k])}</title></rect>`).join('')).join('');
   return `<svg class="chart" viewBox="0 0 745 222">${[0,.25,.5,.75,1].map(f=>`<path d="M78 ${188-f*166}h650" stroke="var(--line)" stroke-dasharray="4 4"/><text x="0" y="${192-f*166}">${fmtY(f*max)}</text>`).join('')}${series}${samples.map((s,j)=>j%Math.ceil(samples.length/6)?'':`<text x="${78+j*step}" y="214">${stamp(s)}</text>`).join('')}</svg><div class="legend"><b>接收</b><b>发送</b></div>`;
 }
+function versionText(raw){
+ const text=String(raw??'').trim().replace(/^easytier-(?:core|cli|agent)\s+/i,'');
+ if(!text||/^(unknown|none|null|n\/a|[-—])$/i.test(text))return '';
+ return text.replace(/^v?(?=\d)/i,'v');
+}
+const panelVersion=()=> '主控版本 '+(versionText(state.panelVersion)||'未知');
+function nodeVersions(m){
+ if(m.agent_status==='unpaired')return {agent:'',core:'',cli:'',missing:'未配对'};
+ const paired=m.agent_status==='paired';
+ return {agent:versionText(m.agent_version),core:paired?'':versionText(m.core_version),
+         cli:paired?'':versionText(m.cli_version),missing:paired?'等待心跳':'未上报'};
+}
+function nodeVersionLine(m,v){
+ if(m.agent_status==='unpaired')return '<small>节点版本待配对</small>';
+ const note=m.agent_status==='offline'?'<span>上次上报</span>':'';
+ const core=v.core.replace(/-[a-f0-9]{7,40}$/i,'');
+ return '<small class="node-versions">'+note+
+   '<span>Agent <b>'+esc(v.agent||v.missing)+'</b></span>'+
+   '<span title="'+esc(v.core||v.missing)+'">Core <b>'+esc(core||v.missing)+'</b></span></small>';
+}
 function dashboard(){
   const rows=totalRows(),online=state.machines.filter(m=>m.agent_status==='online').length;
   const sum=k=>rows.reduce((v,g)=>v+g[k],0);
   const alerts=state.usage.filter(g=>g.exceeded);
   const order=[...rows].sort((a,b)=>b.monthly-a.monthly).slice(0,5);
   const create=canEdit()?btn('node',label('createNode'),'','','plus'):'';
-  return head(label('home'),state.me.team_name,create)+
+  return head(label('home'),[state.me.team_name,panelVersion()].filter(Boolean).join(' · '),create)+
     (alerts.length?`<div class="notice">${link('traffic',`${alerts.length} 项流量配额已达上限，查看详情 →`)}</div>`:'')+
     `<div class="metrics">${metric('online',online+' / '+rows.length,'nodes')+metric('networks',state.networks.length,'networks')+metric('incoming',fmt(sum('rx')),'incoming')+metric('outgoing',fmt(sum('tx')),'outgoing')}</div>`+
     (!rows.length?`<section class="panel">${panelHead('开始使用','安装节点后，进入主网络绑定节点并下发配置。')}<div class="steps">${[['nodes','登记并安装节点'],['networks','创建主网络'],['networks','绑定节点与配置']].map(([key,t],i)=>`<a href="#${key}"><i>0${i+1}</i>${t}${icon('arrow')}</a>`).join('')}</div></section>`:'')+
@@ -568,104 +589,109 @@ function dashboard(){
       return [link('networks/'+n.id,n.name),esc(n.network_name),new Set(items.map(i=>i.machine_id)).size,items.filter(i=>i.observed_state==='running'&&machine(i.machine_id)?.agent_status==='online').length,fmt(state.usage.filter(g=>g.network_id===n.id).reduce((s,g)=>s+g.total,0))];
     }),'尚未创建网络')}</section>`;
 }
-const listFields = {
- nodes:{created:'创建时间',name:'节点名称',status:'在线状态',seen:'最后心跳',bytes:'累计流量',count:'绑定网络数',manual:'自定义顺序'},
- networks:{created:'创建时间',name:'网络名称',identity:'网络标识',cidr:'IPv4 网段',count:'绑定节点数',instances:'实例数',manual:'自定义顺序'}
-};
-const collator=new Intl.Collator('zh-CN',{numeric:true,sensitivity:'base'});
 function sortKey(page){return 'etcc_sort_'+state.me.id+'_'+page}
-function preference(page){
+function sortedRows(page){
+ const rows=page==='nodes'?state.machines:state.networks;
  let pref;
  try{pref=JSON.parse(localStorage.getItem(sortKey(page)))}catch{}
- if(!pref || !Object.hasOwn(listFields[page],pref.field))return {field:'created',desc:true,order:[]};
- return {field:pref.field,desc:pref.field!=='manual'&&!!pref.desc,order:Array.isArray(pref.order)?pref.order:[]};
+ const ids=Array.isArray(pref?.order)?pref.order:[];
+ const pos=new Map(ids.map((id,i)=>[id,i]));
+ return [...rows].sort((a,b)=>(pos.get(a.id)??ids.length)-(pos.get(b.id)??ids.length));
 }
-function sortedRows(page,pref=preference(page)){
- const nodes=page==='nodes',rows=nodes?state.machines:state.networks;
- const positions=new Map(pref.order.map((id,i)=>[id,i]));
- const status={online:0,offline:1,paired:2,unpaired:3};
- const groups=new Map(),counts=new Map();
- for(const i of state.instances){
-   if(!i.bound)continue;
-   const key=nodes?i.machine_id:i.network_id;
-   if(!groups.has(key))groups.set(key,new Set());
-   groups.get(key).add(nodes?i.network_id:i.machine_id);
-   counts.set(key,(counts.get(key)||0)+1);
- }
- const totals=new Map(totalRows().map(g=>[g.machine_id,g.total]));
- function value(r){
-   switch(pref.field){
-     case 'manual':return positions.get(r.id)??positions.size;
-     case 'name':return r.name;
-     case 'identity':return r.network_name;
-     case 'cidr':return r.cidr||null;
-     case 'count':return groups.get(r.id)?.size||0;
-     case 'instances':return counts.get(r.id)||0;
-     case 'status':return status[r.agent_status]??4;
-     case 'bytes':return totals.get(r.id)||0;
-     case 'seen':return r.last_seen_at?Date.parse(r.last_seen_at):null;
-     default:return Date.parse(r.created_at);
-   }
- }
- return rows.map(row=>({row,key:value(row)})).sort(({key:a},{key:b})=>{
-   if(a==null||b==null)return Number(a==null)-Number(b==null);
-   return (pref.desc?-1:1)*(typeof a==='string'?collator.compare(a,b):a-b);
- }).map(x=>x.row);
+function moveItem(page,id,to,visible){
+ const all=sortedRows(page).map(r=>r.id);
+ const shown=all.filter(k=>visible.includes(k));
+ const i=shown.indexOf(id),j=shown.indexOf(to);
+ if(i<0||j<0||i===j)return;
+ shown.splice(i,1);shown.splice(j,0,id);
+ let next=0;
+ const order=all.map(k=>visible.includes(k)?shown[next++]:k);
+ localStorage.setItem(sortKey(page),JSON.stringify({field:'manual',order}));
+ return order;
 }
-function sortBar(page){
- const pref=preference(page);
- const options=Object.entries(listFields[page]).map(([key,title])=>
-   '<option value="'+key+'" '+(key===pref.field?'selected':'')+'>'+title+'</option>').join('');
- return '<div class="sort-tools"><label for="sortField">排序</label><select id="sortField">'+options+'</select>'+
-   (pref.field==='manual'?'':btn('direction',pref.desc?'↓ 降序':'↑ 升序','','secondary small'))+
-   btn('reorder','手动排序','','secondary small')+'</div>';
+function grip(name){
+ return '<button type="button" class="drag-grip" title="拖动排序，也可用方向键调整" aria-label="拖动排序 '+esc(name)+'"><svg width="16" height="20" viewBox="0 0 16 20" aria-hidden="true"><path stroke="currentColor" stroke-width="3.4" stroke-linecap="round" d="M5 4h0m6 0h0M5 10h0m6 0h0M5 16h0m6 0h0"/></svg></button>'
 }
-function changeOrder(update){
- const page=state.path[0],query=$('#find').value,status=$('#statusFilter')?.value;
- const pref={...preference(page),...update};
- try{localStorage.setItem(sortKey(page),JSON.stringify(pref))}
- catch{throw Error('无法保存排序，请允许浏览器使用本地存储')}
- render();
- $('#find').value=query;
- if($('#statusFilter'))$('#statusFilter').value=status;
- filterCards();
+let drag=null;
+function rearrange(card,target){
+ if(!target||card===target||card.parentNode!==target.parentNode)return;
+ const items=$$('[data-itemid]',card.parentNode);
+ try{
+   const order=moveItem(state.path[0],card.dataset.itemid,target.dataset.itemid,items.filter(c=>!c.hidden).map(c=>c.dataset.itemid));
+   if(!order)return;
+   const index=new Map(items.map(c=>[c.dataset.itemid,c]));
+   for(const id of order)card.parentNode.append(index.get(id));
+   $('.drag-grip',card).focus({preventScroll:true});
+ }catch{toast('无法保存顺序，请允许浏览器使用本地存储',true)}
 }
+document.addEventListener('pointerdown',e=>{
+ const handle=e.target.closest('.drag-grip');
+ if(!handle||drag||e.button!==0)return;
+ e.preventDefault();
+ const card=handle.closest('[data-itemid]');
+ drag={card,pointer:e.pointerId};
+ handle.setPointerCapture(e.pointerId);
+ card.classList.add('dragging');
+});
+document.addEventListener('pointermove',e=>{
+ if(!drag||drag.pointer!==e.pointerId)return;
+ if(e.clientY>innerHeight-48||e.clientY<65)window.scrollBy(0,e.clientY<65?-16:16);
+ const dest=document.elementFromPoint(e.clientX,e.clientY)?.closest('[data-itemid]');
+ drag.target?.classList.remove('drop-here');
+ drag.target=dest;
+ if(dest&&drag.card!==dest)dest.classList.add('drop-here');
+});
+function finishDrag(e){
+ if(!drag||drag.pointer!==e.pointerId)return;
+ const {card,target}=drag;
+ drag=null;
+ card.classList.remove('dragging');target?.classList.remove('drop-here');
+ if(e.type==='pointerup')rearrange(card,target);
+}
+for(const type of ['pointerup','pointercancel','lostpointercapture'])document.addEventListener(type,finishDrag);
+document.addEventListener('keydown',e=>{
+ const handle=e.target.closest('.drag-grip');
+ if(!handle||!['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key))return;
+ e.preventDefault();
+ const card=handle.closest('[data-itemid]'),cards=$$('[data-itemid]:not([hidden])',card.parentNode);
+ rearrange(card,cards[cards.indexOf(card)+(['ArrowUp','ArrowLeft'].includes(e.key)?-1:1)]);
+});
 function filterCards(){
  const query=$('#find').value.toLowerCase().trim(),st=$('#statusFilter')?.value;
  for(const card of $$('[data-filter]'))card.hidden=!card.dataset.filter.toLowerCase().includes(query)||!!st&&card.dataset.status!==st;
  $('.no-results').hidden=!!$('[data-filter]:not([hidden])');
 }
-function reorderDialog(){
- const rows=sortedRows(state.path[0]);
- showModal('手动排序','<p class="hint">调整全部条目，顺序保存在当前设备的浏览器中。新增条目排在末尾。</p>'+
-   '<ol id="reorderList">'+rows.map(r=>'<li data-item="'+esc(r.id)+'"><div class="row"><b>'+esc(r.name)+'</b><div class="actions">'+
-     btn('move-up','上移','','secondary small')+btn('move-down','下移','','secondary small')+'</div></div></li>').join('')+
-   '</ol><div class="form-actions">'+btn('close','取消')+btn('save-order','保存顺序','','')+'</div>');
-}
 function filterBar(hint,withStatus=false){
- return `<div class="filters"><div class="search">${icon('search')}<input type="search" placeholder="${hint}" id="find"></div>${withStatus?'<select id="statusFilter" aria-label="按状态筛选"><option value="">全部状态</option><option value="online">在线</option><option value="offline">离线</option><option value="unpaired">未配对</option><option value="paired">已配对</option></select>':''}${sortBar(withStatus?'nodes':'networks')}</div>`;
+ return `<div class="filters"><div class="search">${icon('search')}<input type="search" placeholder="${hint}" id="find"></div>${withStatus?'<select id="statusFilter" aria-label="按状态筛选"><option value="">全部状态</option><option value="online">在线</option><option value="offline">离线</option><option value="unpaired">未配对</option><option value="paired">已配对</option></select>':''}<span class="muted">拖动卡片上的手柄调整顺序</span></div>`;
 }
 function nodeList(){
  return head(label('nodes'),`共 ${state.machines.length} 台节点`,canEdit()?btn('node',label('createNode'),'','','plus'):'')+
- filterBar('搜索节点、主机名或备注',true)+`<div class="cards">${sortedRows('nodes').map(m=>{
-   const g=usage(m.id);
-   return `<section data-filter="${esc([m.name,m.hostname,m.notes].join(' '))}" data-status="${m.agent_status}" class="panel card">
-   <a class="row" href="#nodes/${m.id}"><div class="identity"><i>${icon('nodes')}</i><div><h2>${esc(m.name)}</h2><small>${esc(m.hostname||m.notes||'等待接入')}</small></div></div>${badge(m.agent_status)}</a>
+ filterBar('搜索节点、主机名、备注或版本',true)+`<div class="cards">${sortedRows('nodes').map(m=>{
+   const g=usage(m.id),v=nodeVersions(m);
+   return `<section data-itemid="${esc(m.id)}" data-filter="${esc([m.name,m.hostname,m.notes,v.agent,v.core,v.cli].join(' '))}" data-status="${m.agent_status}" class="panel card">
+   <div class="row card-id">${grip(m.name)}<a class="row" href="#nodes/${m.id}"><div class="identity"><i>${icon('nodes')}</i><div><h2>${esc(m.name)}</h2><small>${esc(m.hostname||m.notes||'等待接入')}</small></div></div>${badge(m.agent_status)}</a></div>
+   <div class="node-meta"><small>${m.upgrading?"升级"+(m.upgrading==="pending"?"排队中":"处理中"):m.retiring?"卸载"+(m.retiring==="pending"?"排队中":"处理中"):m.transport==="ws"?"WebSocket":m.transport==="http"?"HTTP 轮询":"等待通信"}</small>${nodeVersionLine(m,v)}</div>
    <div class="row"><span>${L('total')}</span><strong>${fmt(g.total)}</strong></div>
    <div class="row"><span class="muted">已绑定 ${new Set(state.instances.filter(i=>i.bound&&i.machine_id===m.id).map(i=>i.network_id)).size} 个网络</span>${gauge(g)}</div>
-   <footer>${link('nodes/'+m.id,'查看详情','btn secondary')}${canEdit()?btn(m.agent_status==='unpaired'?'install-link':'node',m.agent_status==='unpaired'?label('install'):'编辑',m.id,'soft'):''}</footer></section>`;
+   <footer>${canEdit()?btn('install-link','安装/更新',m.id,'soft'):''}${link('nodes/'+m.id,'查看详情','btn secondary')}${canEdit()?btn('node','编辑',m.id,'secondary'):''}</footer></section>`;
  }).join('')}</div><div class="no-results" ${state.machines.length?'hidden':''}>${empty(state.machines.length?'没有匹配的节点':'添加首台节点后即可生成安装命令')}</div>`;
 }
 function quotaButton(g){return admin()?btn('quota',label('quota'),g.machine_id+'/'+g.network_id,'soft small'):''}
 function nodeDetail(m,tab){
- const base='nodes/'+m.id,g=usage(m.id);
+ const base='nodes/'+m.id,g=usage(m.id),v=nodeVersions(m);
  const groups=state.usage.filter(u=>u.machine_id===m.id&&u.network_id);
- return crumb(['nodes',label('nodes')],[base,m.name])+head(m.name,m.notes,canEdit()?btn('node','编辑',m.id,'secondary','edit')+btn('uninstall-link','卸载节点',m.id,'danger')+btn('install-link',m.agent_status==='unpaired'?label('install'):'重装 / 升级',m.id,'','packages'):'')+
- tabs(base,[['',label('traffic')],['details',label('details')],['activity',label('activity')]],tab)+
- (tab==='details'?`<section class="panel">${panelHead('运行状态','',badge(m.agent_status))}
- <dl>${[['主机名',m.hostname],['系统',m.os],['Agent',m.agent_version],['Core',m.core_version],['CLI',m.cli_version],['最后心跳',date(m.last_seen_at)]].map(([k,v])=>`<dt>${k}</dt><dd>${esc(v||'—')}</dd>`).join('')}</dl>
+ const menu=[['',label('traffic')],['details',label('details')],['activity',label('activity')]];
+ if(canEdit())menu.push(['other','其他']);
+ return crumb(['nodes',label('nodes')],[base,m.name])+head(m.name,m.notes,canEdit()?btn('node','编辑',m.id,'secondary','edit')+btn('install-link',m.agent_status==='unpaired'?label('install'):'升级 / 重装',m.id,'','packages'):'')+
+ tabs(base,menu,tab)+
+ (tab==='other'&&canEdit()?`<section class="panel node-other">
+ ${panelHead('卸载节点','移除主机上的节点程序和数据，保留面板记录与统计。',btn('uninstall-link','卸载节点',m.id,'danger'))}
+ ${admin()?panelHead('删除节点','删除面板记录、绑定和统计。可在确认时选择同时卸载。',btn('delete-node','删除节点',m.id,'danger')):''}
+ </section>`:
+ tab==='details'?`<section class="panel">${panelHead('运行状态',m.agent_status==='offline'?'节点离线，版本为上次心跳上报的结果。':'',badge(m.agent_status))}
+ <dl>${[['通信方式',m.transport==='ws'?'WebSocket':m.transport==='http'?'HTTP 轮询':'—'],['主机名',m.hostname],['系统',m.os],['Agent 版本',v.agent||v.missing],['EasyTier Core 版本',v.core||v.missing],['EasyTier CLI 版本',v.cli||v.missing],['最后心跳',date(m.last_seen_at)]].map(([k,v])=>`<dt>${k}</dt><dd>${esc(v||'—')}</dd>`).join('')}</dl>
  ${canEdit()?`<div class="actions">${['启动','重启','停止'].map((t,j)=>btn('core',t+' Core',m.id+'/'+['start','restart','stop'][j],j===2?'danger':'secondary')).join('')}</div>`:''}</section>`:
- tab==='activity'?`<section class="panel">${table(['操作','状态','提交时间','结果'],state.commands.map(c=>[esc(c.command_type),badge(c.status),date(c.created_at),`<details><summary>详情</summary><pre>${esc(c.result_json)}</pre></details>`]))}</section>`:
+ tab==='activity'?`<section class="panel">${table(['操作','状态','提交时间','结果'],state.commands.map(c=>[c.command_type==='upgrade_agent'?'升级 Agent':esc(c.command_type),badge(c.status),date(c.created_at),`<details><summary>详情</summary><pre>${esc(c.result_json)}</pre></details>`]))}</section>`:
  `<div class="metrics">${metric('total',fmt(g.total),'traffic')+metric('incoming',fmt(g.rx),'incoming')+metric('outgoing',fmt(g.tx),'outgoing')}<div class="metric">${panelHead(label('quota'),'',quotaButton(g))}${gauge(g)}</div></div>
  <section class="panel">${panelHead('分网络用量','本月按 UTC 自然月统计，单位为隧道接收与发送字节。')}
  ${usageTable(groups,true)}</section>`);
@@ -688,9 +714,9 @@ function networksPage(){
  return head(label('networks'),`共 ${state.networks.length} 个网络`,link('networks/topology',label('topology'),'btn secondary')+(canEdit()?btn('net',label('createNetwork'),'','','plus'):''))+filterBar('搜索名称或网络标识')+
  `<div class="cards">${sortedRows('networks').map(n=>{
    const items=state.instances.filter(i=>i.bound&&i.network_id===n.id);
-   return `<a class="panel card" href="#networks/${n.id}" data-filter="${esc(n.name+' '+n.network_name+' '+n.cidr)}">
-    <div class="row"><div class="identity"><i>${icon('networks')}</i><div><h2>${esc(n.name)}</h2><small>${esc(n.network_name)} · ${esc(n.cidr||'待补录网段')}</small></div></div>${icon('arrow')}</div>
-    <p>${esc(n.description||'暂无描述')}</p><footer><span>${new Set(items.map(i=>i.machine_id)).size} 台节点</span><span>${items.length} 个实例</span></footer></a>`;
+   return `<section class="panel card" data-itemid="${esc(n.id)}" data-filter="${esc(n.name+' '+n.network_name+' '+n.cidr)}">
+    <div class="row card-id">${grip(n.name)}<a class="row" href="#networks/${n.id}"><div class="identity"><i>${icon('networks')}</i><div><h2>${esc(n.name)}</h2><small>${esc(n.network_name)} · ${esc(n.cidr||'待补录网段')}</small></div></div>${icon('arrow')}</a></div>
+    <p>${esc(n.description||'暂无描述')}</p><footer><span>${new Set(items.map(i=>i.machine_id)).size} 台节点</span><span>${items.length} 个实例</span></footer></section>`;
  }).join('')}</div><div class="no-results" ${state.networks.length?'hidden':''}>${empty(state.networks.length?'没有匹配的网络':'创建网络后即可绑定节点')}</div>`;
 }
 function networkDetail(n,tab){
@@ -761,11 +787,33 @@ function storagePage(){
  ${storageSections.map(([title,fields],i)=>`<details ${i?'':'open'}><summary>${title}</summary><div class="form-grid">${Object.entries(fields).map(([k,t])=>field(k,t,c[k],`type="number" required min="${s.bounds[k][1]}" max="${s.bounds[k][2]}"`)).join('')}</div></details>`).join('')}
  ${owner()?formEnd('保存策略'):''}</fieldset></form></section>`;
 }
+function communicationPage(){
+ const c=state.communication;
+ const inputs=[['poll','HTTP 指令轮询',2,300],['heartbeat','节点心跳',5,120],['traffic','流量采样',5,600],
+   ['topology','拓扑上报',5,600],['offline','离线判定',30,1800],['retry','WebSocket 重试',10,600]];
+ return '<section class="panel">'+panelHead('连接与同步','适用于本团队新版节点。已连接节点自动应用，旧节点需升级后生效。')+
+   '<form id="communicationForm" class="form-grid">'+select('mode','连接模式',[['auto','自动 · WebSocket 优先，HTTP 备用'],['http','仅 HTTP 轮询']],c.mode)+
+   inputs.map(([key,name,min,max])=>field(key,name+'（秒）',c[key],'type="number" required min="'+min+'" max="'+max+'"')).join('')+
+   '<p class="hint span2">流量与拓扑间隔需为心跳的整数倍。离线判定至少为心跳的 3 倍。WebSocket 连接正常时，主控会即时通知节点领取指令。</p>'+
+   formEnd('保存通信设置')+'</form></section>';
+}
+function retireDialog(id,remove){
+ const m=machine(id);
+ const choice=remove?'<p>将删除主控内的节点、绑定、配置、流量和命令记录。仅删除主控记录时，节点上的程序和网络继续运行，面板将失去控制。</p>'+
+   '<label class="check-item"><input name="remote" type="checkbox" '+(!m.can_retire||m.retiring?'disabled':'')+'>同时卸载节点并永久删除该机节点目录内的数据</label>':
+   '<p>将停止节点的全部网络，删除自启、程序、密钥、配置和本地数据。主控保留节点记录及统计，可重新配对。</p>';
+ const note=m.retiring?'卸载'+(m.retiring==='pending'?'已排队，删除主控记录将取消未领取的命令。':'已领取，删除记录不能中止正在执行的卸载。'):
+  m.can_retire?'离线节点在 24 小时内上线会执行卸载，逾期未领取自动失效。同步删除会等待成功回执。':'此节点尚未支持远程卸载。请通过 HTTPS 使用新版安装脚本升级并等待心跳。';
+ modalForm(remove?'删除节点':'远程卸载',remove?'deleteNodeForm':'uninstallNodeForm',
+   '<div class="span2">'+choice+'<p class="hint">'+note+'</p></div>'+field('confirm','输入节点名称确认 · '+m.name,'','required autocomplete="off"'),
+   remove?'确认删除':'确认远程卸载',id);
+}
 function settingsPage(tab){
- const opts=[['access','settings','域名、反向代理、端口、登录有效期与备份时间'],['account','users','个人资料与登录密码'],['users','users','团队成员与访问权限'],['packages','packages','Agent、Core、CLI 与更新通道'],['storage','storage','容量、备份与保留策略'],['labels','labels','品牌、导航、模块与按钮文字']];
- if(!tab)return head(label('settings'))+`<section class="panel menu">${opts.filter(([k])=>!['access','labels'].includes(k)||owner()).map(([k,g,d])=>`<a href="#settings/${k}"><i>${icon(g)}</i><div><h2>${L(k)}</h2><small>${d}</small></div>${icon('arrow')}</a>`).join('')}</section>`;
+ const opts=[...(admin()?[['communication','nodes','连接方式、指令轮询、心跳和流量上报']]:[]),['access','settings','域名、反向代理、端口、登录有效期与备份时间'],['account','users','个人资料与登录密码'],['users','users','团队成员与访问权限'],['packages','packages','Agent、Core、CLI 与更新通道'],['storage','storage','容量、备份与保留策略'],['labels','labels','品牌、导航、模块与按钮文字']];
+ if(!tab)return head(label('settings'),panelVersion())+`<section class="panel menu">${opts.filter(([k])=>!['access','labels'].includes(k)||owner()).map(([k,g,d])=>`<a href="#settings/${k}"><i>${icon(g)}</i><div><h2>${L(k)}</h2><small>${d}</small></div>${icon('arrow')}</a>`).join('')}</section>`;
  let body='';
- if(tab==='access'&&owner())body=accessPage();
+ if(tab==='communication'&&admin())body=communicationPage();
+ else if(tab==='access'&&owner())body=accessPage();
  else if(tab==='labels'&&owner()){
    body=`<section class="panel"><form id="labelsForm">${panelHead('自定义显示文字','留空使用默认名称。修改对所有成员生效。',btn('reset-labels','恢复默认'))}
     ${[['品牌与导航',0,7],['设置与详情',7,20],['指标和操作',20,Object.keys(defaults).length]].map(([t,a,b],j)=>`<details ${j?'':'open'}><summary>${t}</summary><div class="form-grid">${Object.entries(defaults).slice(a,b).map(([k,v])=>field(k,v,state.labels[k]||'',`placeholder="${v}" maxlength="40"`)).join('')}</div></details>`).join('')}
@@ -815,6 +863,7 @@ async function reload(silent=false){
    }
  }
  if(section==='settings'){
+   if(id==='communication'&&admin())requests.communication='/api/system/communication';
    if(id==='access'&&owner())requests.access='/api/system/access';
    if(id==='users')requests.users='/api/users';
    if(id==='storage')requests.storage='/api/system/storage';
@@ -826,7 +875,7 @@ async function reload(silent=false){
  }
  const results=await Promise.all(Object.entries(requests).map(async([k,path])=>[k,await api(path)]));
  if(ticket!==seq||!state.me)return;
- if(silent&&(dirty||$('dialog[open]')||document.hidden||$('#find')?.value||$('#statusFilter')?.value||$('main details[open]')||$('main :focus'))){
+ if(silent&&(drag||dirty||$('dialog[open]')||document.hidden||$('#find')?.value||$('#statusFilter')?.value||$('main details[open]')||$('main :focus'))){
    schedule();return;
  }
  Object.assign(state,{path,selectedInstance:iid,selectedNetwork:id,runtime:null},Object.fromEntries(results));
@@ -900,17 +949,34 @@ function quotaModal(id){
  `<label class="check-item"><input type="checkbox" name="reset">从现在重新计算配额用量</label><p class="hint">按心跳检查，可能有延迟。暂停和恢复会重启共享 Core，其他网络会短暂重连。解除限制后自动恢复，手动停止的节点除外。</p>`,'保存配额',id);
 }
 const send=(url,data={},method='POST')=>api('/api/'+url,{method,body:data instanceof FormData?data:JSON.stringify(data)});
+function upgradeDialog(m){
+ const target=versionText(state.panelVersion),current=nodeVersions(m).agent;
+ if(m.upgrading||m.retiring)return showModal(m.name,'<p>节点正在升级或卸载，请在命令记录查看进度。</p>');
+ let note='',action='';
+ if(!m.can_upgrade){
+   note=m.agent_status==='paired'?'请等待节点首次心跳。':
+     '当前节点不支持自动升级。请在原主机手动升级到 v1.0.2 或更高版本，使用 HTTPS 连接后等待心跳。';
+ }else if(!admin()){
+   note='自动升级需要所有者或管理员权限。';
+ }else{
+   note=(current===target?'已是当前版本，可重新安装。':'')+'仅更新 Agent，保留配置、配对和 Core / CLI 版本。节点网络会短暂重连。'+
+     (m.agent_status==='offline'?'节点离线，24 小时内上线将自动执行。':'');
+   action=btn('upgrade-agent','下发升级指令',m.id,'','packages');
+ }
+ showModal('升级 / 重装 · '+m.name,`<p>当前 Agent ${esc(current||'未上报')} · 目标 ${esc(target||'未知')}</p>
+ <p>${esc(note)}</p><div class="actions">${action}${btn('manual-install','手动安装 / 更新',m.id)}</div>`);
+}
 async function installLink(id){
  const r=await send('machines/'+id+'/install-link');
- showModal(label('install')+' · '+machine(id).name,`<p>在目标 Linux 节点上执行。默认安装至 /opt/easytier-agent，配对码有效期 15 分钟。自定义路径可将命令末尾改为 sudo bash -s -- --dir /srv/et-agent。</p>
+ showModal(label('install')+' · '+machine(id).name,`<p>同一配对码仅可使用一次，15 分钟内有效。升级请在原主机执行，保留配置与状态。</p><h3>Linux</h3><p>/opt/easytier-agent</p>
  <pre>${esc(r.install_command)}</pre>${btn('copy','复制安装命令','','','packages')}
- <details><summary>仅复制安装链接</summary><pre>${esc(r.install_url)}</pre>${btn('copy','复制链接')}</details>`);
+ <h3>Windows · 管理员 PowerShell</h3><p>需在 Program Files 下为所有用户安装 64 位 Python 3.11+，加入 PATH。安装到 %ProgramFiles%\\EasyTier-Agent。</p>
+ <pre>${esc(r.windows_command)}</pre>${btn('copy','复制 Windows 命令','','','packages')}
+ <details><summary>仅复制 Linux 安装链接</summary><pre>${esc(r.install_url)}</pre>${btn('copy','复制链接')}</details>`);
 }
 document.addEventListener('input',e=>{
  if(e.target.id==='find'||e.target.id==='statusFilter'){
    filterCards();
- }else if(e.target.id==='sortField'){
-   return;
  }else if(e.target.closest('main')){
    dirty=true;
    const editor=$('#configText');
@@ -920,12 +986,6 @@ document.addEventListener('input',e=>{
  }
 });
 document.addEventListener('change',e=>{
- if(e.target.id==='sortField'){
-   const field=e.target.value;
-   try{changeOrder({field,desc:['created','seen','bytes','count','instances'].includes(field)})}
-   catch(error){handleError(error)}
-   return;
- }
  if(e.target.closest('.entry')&&e.target.tagName==='SELECT'){
     const row=e.target.closest('.entry'),custom=e.target.value==='raw';
     $('.port',row).hidden=custom;$('.addr',row).placeholder=custom?'完整 URI':'IP 或域名';
@@ -961,17 +1021,6 @@ document.addEventListener('click',async e=>{
       localStorage.setItem('et_theme',document.documentElement.dataset.theme);b.outerHTML=themeButton();return;
    }
    if(a==='logout')return logout();
-   if(a==='direction')return changeOrder({desc:!preference(state.path[0]).desc});
-   if(a==='reorder')return reorderDialog();
-   if(a==='move-up'||a==='move-down'){
-     const row=b.closest('li'),up=a==='move-up',other=up?row.previousElementSibling:row.nextElementSibling;
-     if(other){if(up)other.before(row);else other.after(row);row.scrollIntoView({block:'nearest'})}
-     return;
-   }
-   if(a==='save-order'){
-     changeOrder({field:'manual',desc:false,order:$$('#reorderList li').map(li=>li.dataset.item)});
-     closeModal();return;
-   }
    if(a==='close')return closeModal();
    if(a==='refresh'){
      if(dirty&&!confirm('刷新会丢弃未保存的内容，继续吗？'))return;
@@ -990,14 +1039,22 @@ document.addEventListener('click',async e=>{
      const m=machine(id);
      return modalForm(m?'编辑节点':label('createNode'),'nodeForm',field('name','节点名称',m?.name,'required maxlength="120"')+field('notes','备注',m?.notes,'maxlength="1000"'),m?'保存':'登记并生成安装命令',id);
    }
+   if(a==='delete-node'||a==='remote-remove')return retireDialog(id,a==='delete-node');
    if(a==='uninstall-link'){
      const {command}=await api('/api/agent-uninstall');
-     return showModal('卸载节点 · '+machine(id).name,`<p>请在要卸载的 Linux 主机上执行。脚本会识别本机服务，输入 DELETE 后停止节点并永久删除配置、密钥和运行数据。面板中的记录与统计保留。</p>
+     return showModal('卸载节点 · '+machine(id).name,`${admin()&&machine(id).can_retire&&!machine(id).retiring?btn('remote-remove','下发远程卸载命令',id,'danger'):'<p>远程卸载需管理员权限、新版节点和 HTTPS。</p>'}
+       <p>手动卸载时，Windows 请以管理员运行安装目录的 uninstall.cmd。Linux 请在节点执行下列命令，输入 DELETE 确认。主控记录与统计保留。</p>
        ${command?'<pre>'+esc(command)+'</pre>'+btn('copy','复制卸载命令'):'<p>配置外部面板地址后即可复制远程命令。也可以下载脚本并传到节点执行。</p>'}
        <p><a class="text" href="/uninstall.sh" download>下载卸载脚本</a></p>
        <p class="hint">面板不可用时，可直接在节点安装目录执行 sudo bash uninstall.sh。</p>`);
    }
-   if(a==='install-link'){await installLink(id);return}
+   if(a==='install-link'&&machine(id).agent_status!=='unpaired')return upgradeDialog(machine(id));
+   if(a==='install-link'||a==='manual-install'){await installLink(id);return}
+   if(a==='upgrade-agent'){
+     if(!confirm(`确认向「${machine(id).name}」下发 Agent ${versionText(state.panelVersion)} 升级指令？节点网络会短暂重连。`))return;
+     await send('machines/'+id+'/actions',{action:'upgrade_agent',version:state.panelVersion});
+     await navigate('nodes/'+id+'/activity');toast('升级指令已下发，等待节点回执');return;
+   }
    if(a==='quota')return quotaModal(id);
    if(a==='core'){
      const [mid,op]=id.split('/');
@@ -1083,6 +1140,18 @@ document.addEventListener('submit',async e=>{
        const r=await send('machines',v);closeModal();
        history.pushState(null,'','#nodes/'+r.id);await reload();await installLink(r.id);return;
      }
+     case 'communicationForm':{
+       const settings=Object.fromEntries(Object.entries(v).map(([k,val])=>[k,k==='mode'?val:Number(val)]));
+       await send('system/communication',settings,'PUT');break;
+     }
+     case 'deleteNodeForm':case 'uninstallNodeForm':{
+       const remove=f.id==='deleteNodeForm',uninstall=!remove||fd.has('remote');
+       if(uninstall&&!confirm('将永久清除目标主机上的节点程序和数据，确认下发卸载命令？'))return;
+       const acknowledge_running=machine(id)?.retiring==='running';
+       await send('machines/'+id+(remove?'':'/uninstall'),{confirm:v.confirm,uninstall,acknowledge_running},remove?'DELETE':'POST');
+       closeModal();dirty=false;history.pushState(null,'','#nodes');await reload();
+       toast(uninstall?'卸载已排队，等待节点回执':'主控记录已删除');return;
+     }
      case 'accessForm':{
        if(!confirm('确认更新访问设置？更改端口或域名后，当前访问地址可能失效。'))return;
        const saved=await send('system/access',v,'PUT');
@@ -1146,7 +1215,7 @@ document.addEventListener('submit',async e=>{
 });
 (async()=>{
  try{
-   const setup=await api('/api/setup-status');state.labels=setup.labels||{};state.setup=!setup.initialized;
+   const setup=await api('/api/setup-status');state.panelVersion=setup.version||'';state.labels=setup.labels||{};state.setup=!setup.initialized;
    if(!state.token||state.setup)return authView();
    state.me=await api('/api/me');await reload();
  }catch(error){

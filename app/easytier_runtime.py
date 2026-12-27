@@ -150,6 +150,7 @@ def create_package(archive: Path, sha: str, target: str, tag: str, version: str,
                     archive_file(tar, f"bin/{name}", stream, src.stat().st_size, 0o755)
             assets = {
                 "agent.py": root / "agent/agent.py",
+                "ws.zip": root / "agent/ws.zip",
                 "systemd/easytier-agent.service": root / "deploy/systemd/easytier-agent.service",
                 "licenses/LGPL-3.0.txt": root / "docs/licenses/LGPL-3.0.txt",
                 "licenses/GPL-3.0.txt": root / "docs/licenses/GPL-3.0.txt",
