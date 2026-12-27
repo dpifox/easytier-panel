@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+import datetime as dt
+import os
+import shutil
+import sqlite3
+import sys
+from pathlib import Path
+
+source = Path(os.environ.get("DATABASE_PATH", Path(__file__).resolve().parents[1]/"data/data.db"))
+backup_dir = Path(os.environ.get("BACKUP_DIR", source.parent/"backups"))
+root = Path(__file__).resolve().parent
+sys.path.insert(0, str((root if (root/"app").is_dir() else root.parent)/"app"))
+import policy
+if not source.exists():
+    print(f"Database not found: {source}", file=sys.stderr); sys.exit(1)
+backup_dir.mkdir(parents=True, exist_ok=True)
+source_size = source.stat().st_size + (Path(str(source)+"-wal").stat().st_size if Path(str(source)+"-wal").exists() else 0)
+free = shutil.disk_usage(backup_dir).free
+if free < source_size + 32*1024*1024:
+    print(f"Not enough free space for backup: need about {source_size+32*1024*1024} bytes, have {free}", file=sys.stderr); sys.exit(2)
+stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+target = backup_dir / f"data-{stamp}.db"
+try:
+    src = sqlite3.connect(source.resolve().as_uri()+"?mode=ro", uri=True, timeout=10)
+    cfg = policy.settings(src) if src.execute("SELECT 1 FROM sqlite_master WHERE name='schema_meta'").fetchone() else policy.DEFAULT
+    staging = target.with_suffix(".partial")
+    dst = sqlite3.connect(staging, timeout=10)
+    src.backup(dst, pages=512, sleep=0.05)
+    check = dst.execute("PRAGMA quick_check").fetchone()[0]
+    dst.close(); src.close()
+    if check != "ok": raise RuntimeError(f"Backup integrity check failed: {check}")
+    os.chmod(staging, 0o600)
+    staging.replace(target)
+except Exception:
+    target.with_suffix(".partial").unlink(missing_ok=True)
+    raise
+if cfg["auto"]:
+    policy.prune_backups(backup_dir, cfg)
+print(f"Backup completed: {target} ({target.stat().st_size} bytes)")

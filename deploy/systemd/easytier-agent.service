@@ -1,0 +1,31 @@
+[Unit]
+Description=EasyTier Control Center Node Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=easytier-agent
+Group=easytier-agent
+EnvironmentFile=@DIR@/agent.env
+WorkingDirectory=@DIR@/state
+ExecStart=@DIR@/python3 -I -B @DIR@/agent.py
+StandardOutput=append:@DIR@/state/agent.log
+StandardError=inherit
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+TasksMax=4096
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=@DIR@/config @DIR@/state
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+DeviceAllow=/dev/net/tun rw
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

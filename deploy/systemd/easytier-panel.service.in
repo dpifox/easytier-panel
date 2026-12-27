@@ -1,0 +1,28 @@
+# ETCC managed panel @OWNER@
+[Unit]
+Description=EasyTier Control Center (@INSTANCE@)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=@DIR@/.etcc
+ConditionPathExists=@DIR@/data/data.db
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=@UID@
+Group=@GID@
+WorkingDirectory=@DIR@
+ExecStart=@PYTHON@ -I -B -u scripts/panel.py service
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=120
+TimeoutStopSec=40
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

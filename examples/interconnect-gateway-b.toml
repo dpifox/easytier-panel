@@ -1,0 +1,16 @@
+# Example only. Replace network identity and peer values before use.
+ipv4 = "10.146.0.1/24"
+dhcp = false
+
+[network_identity]
+network_name = "lab-main"
+network_secret = "REPLACE_WITH_A_LONG_RANDOM_SECRET"
+
+[[peer]]
+uri = "tcp://YOUR_EASYTIER_PEER_B:11010"
+
+[flags]
+dev_name = "et-lab"
+no_tun = false
+use_smoltcp = false
+proxy_forward_by_system = false # Panel switches this to true for full/allowlist interconnect.
