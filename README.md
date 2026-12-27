@@ -40,7 +40,7 @@
 ```bash
 unzip easytier-control-center-v1.0.2.zip
 cd easytier-control-center-v1.0.2
-bash install.sh --dir "$HOME/easytier-panel"
+bash install.sh
 ```
 
 按提示设置管理员用户名和至少 12 位的密码。默认安装会注册 systemd 服务并启用开机自启，普通用户需要 sudo 权限。仅需手动启停面板时，可在安装命令末尾加上 `--no-autostart`。
