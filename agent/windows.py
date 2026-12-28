@@ -181,7 +181,7 @@ def retire(base):
 
 def agent_environment():
     cfg=json.loads((ROOT/'agent.json').read_bytes())
-    return dict(os.environ,**cfg,ET_REMOTE_REMOVE='1',ET_AGENT_UPDATE_DIR=str(ROOT/'updates'),ET_AGENT_CONFIG_DIR=str(ROOT/'config'),
+    return dict(os.environ,**cfg,ET_REMOTE_REMOVE='1',ET_DYNAMIC_REMOVE='1',ET_AGENT_UPDATE_DIR=str(ROOT/'updates'),ET_AGENT_CONFIG_DIR=str(ROOT/'config'),
              ET_AGENT_STATE_DIR=str(STATE),ET_EASYTIER_CORE_BIN=str(ROOT/'bin/easytier-core.exe'),
              ET_EASYTIER_CLI_BIN=str(ROOT/'bin/easytier-cli.exe'),HOME=str(STATE),
              APPDATA=str(STATE),LOCALAPPDATA=str(STATE),USERPROFILE=str(STATE),
@@ -193,7 +193,9 @@ def run():
     env=agent_environment()
     while not STOP.exists():
         if REQUEST.is_file():
-            retire(env['ET_PANEL_URL'])
+            current=ROOT/'updates/current.json'
+            settings=json.loads(current.read_bytes()).get('settings',{}) if current.is_file() else {}
+            retire(settings.get('ET_PANEL_URL',env['ET_PANEL_URL']))
             return
         with (STATE/'agent.log').open('ab',buffering=0) as log:
             proc=subprocess.run([sys.executable,'-I','-B','-u','-X','utf8',ROOT/'agent.py'],

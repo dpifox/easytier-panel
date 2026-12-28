@@ -68,6 +68,7 @@ with tempfile.TemporaryDirectory() as tmp:
         proc=start()
         wait(lambda:machine()["can_upgrade"] and machine()["transport"]=="ws")
         token=(state/"agent.token").read_text().strip()
+        api(m+"/actions",dict(action,force="true"),400)
         api(m+"/actions",dict(action,version="0.0.0"),409)
         cid=api(m+"/actions",action,202)["command_id"]
         api(m+"/actions",action,409)

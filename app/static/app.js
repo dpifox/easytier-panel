@@ -44,7 +44,7 @@ function renderRuntimeSettings() {
     </form>
     <p class="hint" aria-live="polite">${esc(running ? '正在下载并校验，当前安装包可继续使用。' : lastRun)}</p>
     ${check.error && !running ? `<p class="runtime-error" role="status">${esc(check.error)}</p>` : ''}
-    <p class="hint">同步版本用于后续节点安装。已经运行的节点可重新安装升级。</p>
+    <p class="hint">同步后，Linux 节点可在「安装/更新」中下发升级。普通升级按版本更新 Core 和 CLI，强制更新会重装当前选用的版本。</p>
   </section>`;
 }
 
@@ -53,7 +53,7 @@ function renderPackages() {
   const upload = canUpload ? `<details class="package-upload">
     <summary>上传自定义 Agent 包</summary>
     <form id="packageForm" class="form-grid">
-      <div class="field"><label for="packageVersion">包版本（与 manifest.json 一致）</label><input id="packageVersion" name="version" value="1.0.2" required></div>
+      <div class="field"><label for="packageVersion">包版本（与 manifest.json 一致）</label><input id="packageVersion" name="version" value="1.0.3" required></div>
       <div class="field"><label for="packageArch">目标架构</label><select id="packageArch" name="target">
         ${Object.entries(architectureNames).map(([target, label]) => `<option value="${target}">${label}</option>`).join('')}
       </select></div>
@@ -243,19 +243,20 @@ function accessPage(){
  return '<section class="panel">'+panelHead('访问与域名',a.directory+' · 原生运行 · '+(a.autostart?'开机自启已启用':'开机自启未启用'),badge(a.https?'HTTPS 运行中':a.caddy?'Caddy 可用':'未安装 Caddy'))+
  '<form id="accessForm" class="form-grid">'+select('mode','访问方式',[['manual','自行反代'],['auto','域名与自动 HTTPS']],a.domain?'auto':'manual')+
  field('port','本地监听端口',a.port,'type="number" min="1024" max="65535" required')+
- field('url','外部面板地址（节点安装链接）',a.url,'type="url" placeholder="https://panel.example.com"')+
+ field('url','外部面板地址（安装和上报）',a.url,'type="url" placeholder="https://panel.example.com"')+
  field('domain','面板域名',a.domain,'placeholder="panel.example.com"')+
+ field('old_domain','迁移期间保留的旧域名（可选，仅 Agent）',a.old_domain||'','placeholder="old.example.com"')+
  field('ttl','新登录有效期（小时）',a.ttl,'type="number" min="1" max="720" required')+
  field('backup_hour','每天备份时间（服务器本地整点）',a.backup_hour,'type="number" min="0" max="23" required')+
- '<p class="hint span2">上游地址 127.0.0.1。自动 HTTPS 需 Caddy 2、域名解析及公网 80/443。更改访问地址前请保留旧域名转发，已安装的 Agent 仍会使用旧地址。</p>'+formEnd('保存并应用')+'</form></section>';
+ '<p class="hint span2">上游地址 127.0.0.1。自动 HTTPS 需 Caddy 2、域名解析及公网 80/443。迁移时请保留旧域名转发。使用自动 HTTPS 时可在上方填入旧域名。保存后向节点下发升级，核对新上报地址后再移除旧入口。</p>'+formEnd('保存并应用')+'</form></section>';
 }
 function accessMode(){
  const f=$('#accessForm');
  if(!f)return;
  const auto=f.elements.mode.value==='auto';
- for(const key of ['domain','url']){
+ for(const key of ['domain','old_domain','url']){
    const el=f.elements[key];
-   el.disabled=el.closest('label').hidden=auto!==(key==='domain');
+   el.disabled=el.closest('label').hidden=auto!==(key!=='url');
    el.required=auto&&key==='domain';
  }
 }
@@ -689,9 +690,9 @@ function nodeDetail(m,tab){
  ${admin()?panelHead('删除节点','删除面板记录、绑定和统计。可在确认时选择同时卸载。',btn('delete-node','删除节点',m.id,'danger')):''}
  </section>`:
  tab==='details'?`<section class="panel">${panelHead('运行状态',m.agent_status==='offline'?'节点离线，版本为上次心跳上报的结果。':'',badge(m.agent_status))}
- <dl>${[['通信方式',m.transport==='ws'?'WebSocket':m.transport==='http'?'HTTP 轮询':'—'],['主机名',m.hostname],['系统',m.os],['Agent 版本',v.agent||v.missing],['EasyTier Core 版本',v.core||v.missing],['EasyTier CLI 版本',v.cli||v.missing],['最后心跳',date(m.last_seen_at)]].map(([k,v])=>`<dt>${k}</dt><dd>${esc(v||'—')}</dd>`).join('')}</dl>
+ <dl>${[['通信方式',m.transport==='ws'?'WebSocket':m.transport==='http'?'HTTP 轮询':'—'],['Agent 上报地址',m.agent_url||'未上报'],['主机名',m.hostname],['系统',m.os],['Agent 版本',v.agent||v.missing],['EasyTier Core 版本',v.core||v.missing],['EasyTier CLI 版本',v.cli||v.missing],['最后心跳',date(m.last_seen_at)]].map(([k,v])=>`<dt>${k}</dt><dd>${esc(v||'—')}</dd>`).join('')}</dl>
  ${canEdit()?`<div class="actions">${['启动','重启','停止'].map((t,j)=>btn('core',t+' Core',m.id+'/'+['start','restart','stop'][j],j===2?'danger':'secondary')).join('')}</div>`:''}</section>`:
- tab==='activity'?`<section class="panel">${table(['操作','状态','提交时间','结果'],state.commands.map(c=>[c.command_type==='upgrade_agent'?'升级 Agent':esc(c.command_type),badge(c.status),date(c.created_at),`<details><summary>详情</summary><pre>${esc(c.result_json)}</pre></details>`]))}</section>`:
+ tab==='activity'?`<section class="panel">${table(['操作','状态','提交时间','结果'],state.commands.map(c=>[c.command_type==='upgrade_agent'?'升级 Agent':esc(c.command_type),badge(c.status),date(c.created_at),`<details><summary>${c.command_type==='upgrade_agent'?upgradeSummary(c.result_json):'详情'}</summary><pre>${esc(c.result_json)}</pre></details>`]))}</section>`:
  `<div class="metrics">${metric('total',fmt(g.total),'traffic')+metric('incoming',fmt(g.rx),'incoming')+metric('outgoing',fmt(g.tx),'outgoing')}<div class="metric">${panelHead(label('quota'),'',quotaButton(g))}${gauge(g)}</div></div>
  <section class="panel">${panelHead('分网络用量','本月按 UTC 自然月统计，单位为隧道接收与发送字节。')}
  ${usageTable(groups,true)}</section>`);
@@ -949,22 +950,39 @@ function quotaModal(id){
  `<label class="check-item"><input type="checkbox" name="reset">从现在重新计算配额用量</label><p class="hint">按心跳检查，可能有延迟。暂停和恢复会重启共享 Core，其他网络会短暂重连。解除限制后自动恢复，手动停止的节点除外。</p>`,'保存配额',id);
 }
 const send=(url,data={},method='POST')=>api('/api/'+url,{method,body:data instanceof FormData?data:JSON.stringify(data)});
-function upgradeDialog(m){
+function upgradeSummary(raw){
+ try{
+   const r=JSON.parse(raw);
+   const detail=({forced:'已强制重装',updated:'已更新',unchanged:'同版本，已保留',newer:'节点版本较高，已保留',unavailable:'无匹配版本，已跳过'})[r.easytier];
+   if(detail)return esc('EasyTier '+detail+' · '+r.panel_url);
+ }catch{}
+ return '详情';
+}
+async function upgradeDialog(m){
  const target=versionText(state.panelVersion),current=nodeVersions(m).agent;
  if(m.upgrading||m.retiring)return showModal(m.name,'<p>节点正在升级或卸载，请在命令记录查看进度。</p>');
- let note='',action='';
+ let note='',action='',runtime='';
  if(!m.can_upgrade){
    note=m.agent_status==='paired'?'请等待节点首次心跳。':
      '当前节点不支持自动升级。请在原主机手动升级到 v1.0.2 或更高版本，使用 HTTPS 连接后等待心跳。';
  }else if(!admin()){
    note='自动升级需要所有者或管理员权限。';
  }else{
-   note=(current===target?'已是当前版本，可重新安装。':'')+'仅更新 Agent，保留配置、配对和 Core / CLI 版本。节点网络会短暂重连。'+
-     (m.agent_status==='offline'?'节点离线，24 小时内上线将自动执行。':'');
-   action=btn('upgrade-agent','下发升级指令',m.id,'','packages');
+   if(m.os==='win32')runtime='Windows v2.6.4';
+   else{
+     const packages=(await api('/api/agent-packages')).filter(p=>p.active&&p.has_core&&p.has_cli&&p.core_version&&p.cli_version);
+     runtime=packages.map(p=>(architectureNames[p.target]||p.target)+' '+versionText(p.core_version)).join(' · ')||'暂无可用版本';
+   }
+   note='每次升级都会更新 Agent 文件、上报地址和通信设置，保留配对与网络配置。Core 和 CLI 仅在版本较低或缺失时更新。节点网络会短暂重连。'+
+     (m.agent_status==='offline'?'节点离线，24 小时内上线将按领取时的设置执行。':'');
+   action=btn('upgrade-agent','下发升级指令',m.id,'','packages')+btn('force-upgrade-agent','强制更新为当前版本',m.id,'secondary');
  }
- showModal('升级 / 重装 · '+m.name,`<p>当前 Agent ${esc(current||'未上报')} · 目标 ${esc(target||'未知')}</p>
- <p>${esc(note)}</p><div class="actions">${action}${btn('manual-install','手动安装 / 更新',m.id)}</div>`);
+ const versions=nodeVersions(m);
+ showModal('升级 / 重装 · '+m.name,`<p>Agent ${esc(current||'未上报')} → ${esc(target||'未知')}　Core ${esc(versions.core||'—')}　CLI ${esc(versions.cli||'—')}</p>
+ ${runtime?'<p>EasyTier 目标版本　'+esc(runtime)+'</p>':''}
+ <p>当前上报地址　${esc(m.agent_url||'未上报')}<br>目标上报地址　${esc(m.upgrade_url||'尚未配置')}</p>
+ <p>${esc(note)}</p>${action?'<p class="hint">强制更新会重新安装面板当前选用的 EasyTier 版本，即使版本相同或节点版本更高。迁移域名时请保留旧入口，直到新地址心跳确认。</p>':''}
+ <div class="actions">${action}${btn('manual-install','手动安装 / 更新',m.id)}</div>`);
 }
 async function installLink(id){
  const r=await send('machines/'+id+'/install-link');
@@ -1048,11 +1066,13 @@ document.addEventListener('click',async e=>{
        <p><a class="text" href="/uninstall.sh" download>下载卸载脚本</a></p>
        <p class="hint">面板不可用时，可直接在节点安装目录执行 sudo bash uninstall.sh。</p>`);
    }
-   if(a==='install-link'&&machine(id).agent_status!=='unpaired')return upgradeDialog(machine(id));
+   if(a==='install-link'&&machine(id).agent_status!=='unpaired')return await upgradeDialog(machine(id));
    if(a==='install-link'||a==='manual-install'){await installLink(id);return}
-   if(a==='upgrade-agent'){
-     if(!confirm(`确认向「${machine(id).name}」下发 Agent ${versionText(state.panelVersion)} 升级指令？节点网络会短暂重连。`))return;
-     await send('machines/'+id+'/actions',{action:'upgrade_agent',version:state.panelVersion});
+   if(a==='upgrade-agent'||a==='force-upgrade-agent'){
+     const force=a==='force-upgrade-agent';
+     const policy=force?'强制重装当前选用的 Core 和 CLI，可能降级。':'按版本更新 Core 和 CLI，不自动降级。';
+     if(!confirm(`确认更新「${machine(id).name}」的 Agent ${versionText(state.panelVersion)} 和通信配置？\n上报地址：${machine(id).upgrade_url||'未配置'}\n${policy}节点网络会短暂重连。`))return;
+     await send('machines/'+id+'/actions',{action:'upgrade_agent',version:state.panelVersion,force});
      await navigate('nodes/'+id+'/activity');toast('升级指令已下发，等待节点回执');return;
    }
    if(a==='quota')return quotaModal(id);
@@ -1153,6 +1173,9 @@ document.addEventListener('submit',async e=>{
        toast(uninstall?'卸载已排队，等待节点回执':'主控记录已删除');return;
      }
      case 'accessForm':{
+       if(v.domain&&state.access.domain&&v.domain!==state.access.domain&&!v.old_domain){
+         if(confirm('是否临时保留旧域名 '+state.access.domain+'，供已安装的节点领取升级指令？迁移完成后可在访问设置中清空旧域名。'))v.old_domain=state.access.domain;
+       }
        if(!confirm('确认更新访问设置？更改端口或域名后，当前访问地址可能失效。'))return;
        const saved=await send('system/access',v,'PUT');
        state.access=saved;dirty=false;render();accessMode();toast('设置已生效，请核对反向代理和节点连接');return;

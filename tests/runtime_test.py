@@ -52,6 +52,8 @@ def main():
             current = service.status()["packages"][0]
             sha = current["sha256"]
             assert current["source"] == "stable" and current["target"] == TARGET
+            upgraded = runtime.RuntimePackages(directory / "managed", ROOT, "next-patch")
+            assert next(p for p in upgraded.status()["packages"] if p["target"]==TARGET)["sha256"] == sha
             row, file = service.lookup(TARGET, sha)
             assert runtime.file_sha(file) == sha
             with tarfile.open(file) as archive:

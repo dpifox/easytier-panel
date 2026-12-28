@@ -1,3 +1,21 @@
+# v1.0.3 验证记录
+
+- 在 Linux x86_64 临时目录安装原版 v1.0.2 面板，创建节点，使用新版升级脚本升级至 v1.0.3。核对原登录会话、节点 ID、地址设置和新字段。
+- 使用本地 TLS 代理、测试证书和真实 v1.0.2 Agent 验证迁移。旧入口为 127.0.0.1，新入口为 localhost。排队后修改地址和轮询周期，检查节点领取时使用新设置。确认后阻断旧入口并重启，检查没有访问旧地址。再次改到不可达地址时，原配置继续生效。新版 Agent 也单独通过此测试。
+- 同版本模拟文件触发普通升级时无 EasyTier 下载。强制更新时从面板下载一次真实的 x86_64 包，再次普通升级后检查文件未更换。另以实际运行的 v2.6.4 Core 和 CLI 在无 TUN 环境执行 v1.0.2 强制升级，检查新地址、Core 恢复和 TOML 保留。
+- 检查版本比较、缺失和损坏文件、较高版本保留、异常地址、同版重装、调度冲突、回退和上报确认。三个 Linux 架构包核对外层及内部 SHA-256、清单、Agent 文件和 WebSocket 组件。前端用 Node.js 执行渲染及点击处理逻辑。
+- 以上为本机测试。Linux 系统服务、Windows 计划任务、Windows 文件安装和内置 Caddy 进程使用模拟环境。未对公网证书签发、真实 Windows 或 ARM 设备、跨机隧道进行验证。
+
+从解压目录执行 `bash scripts/test.sh`。额外的本机配对和 HTTPS 测试可运行以下命令。HTTPS 测试需要 OpenSSL，第三行的参数为保留的旧版发行目录中的 Agent 路径，旁边需要有原版 ws.zip。
+
+~~~bash
+python3 tests/live_pairing.py
+python3 tests/tls_transport_test.py
+python3 tests/tls_transport_test.py ../easytier-control-center-v1.0.2/agent/agent.py
+~~~
+
+---
+
 # v1.0.2 验证记录
 
 - 使用 v1.0.1 程序创建 SQLite 数据库并启动旧 Agent，切换到 v1.0.2 面板后核对原账号、网络、节点和命令。旧节点可继续执行 Core 重启，自动升级请求被拒绝，队列未新增无效升级任务。

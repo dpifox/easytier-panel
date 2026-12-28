@@ -218,7 +218,9 @@ class RuntimePackages:
             row = bundled.get(sha)
             if row is None and (self.directory / (sha + ".tar.gz")).is_file():
                 row = data["entries"].get(sha)
-            if row and (target not in result or row["version"].startswith(self.version+"-et-")):
+            # A panel patch does not invalidate a previously selected runtime.
+            # Installers and remote upgrades source Agent files from the panel.
+            if row and row["target"] == target:
                 result[target] = {**row, "source": channel}
         return list(result.values())
 

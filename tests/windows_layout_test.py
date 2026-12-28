@@ -53,6 +53,15 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (w.ROOT/'config/a.toml').read_text()=='test' and (w.STATE/'agent.token').read_text()=='test'
         assert json.loads((w.ROOT/'agent.json').read_bytes())['ET_PANEL_PAIRING_CODE']=='second'
         env=w.agent_environment()
+        assert env['ET_DYNAMIC_REMOVE']=='1'
+        current=w.ROOT/'updates/current.json'
+        current.write_text(json.dumps(dict(settings=dict(ET_PANEL_URL='https://new.example.test'))))
+        w.REQUEST.touch()
+        with patch.object(w,'retire') as retire:
+            w.run()
+            retire.assert_called_once_with('https://new.example.test')
+        w.REQUEST.unlink()
+        current.unlink()
         for key in ('HOME','APPDATA','LOCALAPPDATA','USERPROFILE','TEMP','TMP','TMPDIR','XDG_CONFIG_HOME',
                     'XDG_DATA_HOME','XDG_CACHE_HOME','XDG_STATE_HOME','ET_AGENT_CONFIG_DIR','ET_AGENT_STATE_DIR'):
             assert Path(env[key]).is_relative_to(w.ROOT)

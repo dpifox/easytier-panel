@@ -8,6 +8,8 @@ import ipaddress
 import json
 import os
 import re
+import platform
+import shutil
 import signal
 import socket
 import secrets
@@ -22,8 +24,8 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0,str(Path(__file__).resolve().with_name("ws.zip")))
-VERSION = "1.0.2"
-SERVER_URL = os.environ.get("ET_PANEL_URL", "").rstrip("/")
+VERSION = "1.0.3"
+INSTALL_URL = SERVER_URL = os.environ.get("ET_PANEL_URL", "").rstrip("/")
 PAIRING_CODE = os.environ.get("ET_PANEL_PAIRING_CODE", "")
 STATE_DIR = Path(os.environ.get("ET_AGENT_STATE_DIR", "/opt/easytier-agent/state"))
 CONFIG_DIR = Path(os.environ.get("ET_AGENT_CONFIG_DIR", "/opt/easytier-agent/config"))
@@ -883,22 +885,36 @@ def collect_instances(core_running: bool) -> list[dict]:
     return reports
 
 
-def core_version() -> str | None:
-    core = resolve_binary(CORE_BIN,"easytier-core")
-    if not core.is_file(): return None
+_versions = {}
+
+
+def binary_version(binary, name, *, upgrading=False):
+    path = resolve_binary(binary, name)
+    if not path.is_file():
+        return None
     try:
-        result = subprocess.run([str(core),"--version"],capture_output=True,text=True,timeout=4)
-        return result.stdout.strip()[:100] if result.returncode==0 else None
-    except Exception: return None
+        stat = path.stat()
+        key = (path, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        if name in _versions and _versions[name][0] == key:
+            return _versions[name][1]
+        result = subprocess.run([path,"--version"],capture_output=True,text=True,timeout=15 if upgrading else 4)
+        value = result.stdout.strip()[:100] if result.returncode==0 else None
+        if value:
+            _versions[name] = key, value
+        return value
+    except subprocess.TimeoutExpired:
+        if upgrading:
+            raise RuntimeError(name+" 版本检测超时，未替换文件")
+    except (OSError, UnicodeError):
+        return None
+
+
+def core_version() -> str | None:
+    return binary_version(CORE_BIN, "easytier-core")
 
 
 def cli_version() -> str | None:
-    cli = resolve_binary(CLI_BIN, "easytier-cli")
-    if not cli.is_file(): return None
-    try:
-        result = subprocess.run([str(cli), "--version"], capture_output=True, text=True, timeout=4)
-        return result.stdout.strip()[:100] if result.returncode == 0 else None
-    except Exception: return None
+    return binary_version(CLI_BIN, "easytier-cli")
 
 
 class Channel:
@@ -1010,6 +1026,190 @@ def check_slot(record):
     return folder/"agent.py"
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def upgrade_get(base, cid, resource, token=None):
+    if not re.fullmatch(r"[a-f0-9-]{36}", cid):
+        raise ValueError("无效的升级任务")
+    url = f"{base}/agent/v1/upgrades/{cid}/{resource}"
+    headers = {"Authorization":"Bearer " + token} if token else {}
+    req = urllib.request.Request(url, headers=headers)
+    return urllib.request.build_opener(NoRedirect).open(req, timeout=120 if resource not in ("check","plan") else 12)
+
+
+def check_panel(plan, cid):
+    base = plan["panel_url"]
+    parsed = urllib.parse.urlsplit(base)
+    if (not re.fullmatch(r"https?://[a-zA-Z0-9.:\[\]-]+(?:/[\w./~-]*)?", base)
+            or not parsed.hostname or parsed.port == 0
+            or (parsed.scheme != "https" and parsed.hostname not in ("127.0.0.1","localhost","::1"))):
+        raise ValueError("无效的升级地址")
+    if base == SERVER_URL:
+        return
+    # Check the new origin without a bearer token or following a redirect.
+    with upgrade_get(base, cid, "check") as response:
+        proof = json.loads(response.read(4096)).get("proof", "")
+    if not secrets.compare_digest(proof, plan["proof"]):
+        raise ValueError("新地址未指向同一面板，保留原配置")
+
+
+def release_version(value):
+    # EasyTier prints e.g. 2.6.4-8428a89d. Build hashes aren't prereleases.
+    match = re.search(r"\b[vV]?(\d+)\.(\d+)\.(\d+)(?:[-.](alpha|beta|rc|preview|pre)[.-]?(\d*))?",
+                      value or "", re.I)
+    if not match:
+        return None
+    major, minor, patch, label, number = match.groups()
+    rank = {"alpha":0, "beta":1, "pre":2, "preview":2, "rc":3, "":4}
+    return (int(major), int(minor), int(patch), rank[(label or "").lower()], int(number or 0))
+
+
+def linux_target():
+    arch = platform.machine().lower()
+    if arch in ("amd64","x86_64"):return "x86_64-unknown-linux-gnu"
+    if arch in ("aarch64","arm64"):return "aarch64-unknown-linux-gnu"
+    if arch in ("armv7","armv7l","armhf"):return "armv7-unknown-linux-gnueabihf"
+    return None
+
+
+def runtime_action(core, cli, target, force):
+    if not target:
+        if force:
+            raise ValueError("当前架构缺少可用的 Core / CLI 版本，无法强制更新")
+        return "unavailable"
+    if force:
+        return "forced"
+    local = [release_version(v) for v in (core, cli)]
+    if any(v and v > target for v in local):
+        return "newer"
+    return "unchanged" if local == [target, target] else "updated"
+
+
+def fetch_linux_pair(folder, cid, target, package, token):
+    import tarfile
+    import tempfile
+    # Only extract the two named binaries, never a package's scripts or links.
+    with tempfile.TemporaryFile(dir=UPDATES) as file:
+        with upgrade_get(SERVER_URL, cid, target, token) as res:
+            digest = hashlib.sha256()
+            while chunk := res.read(256*1024):
+                if file.tell() + len(chunk) > 110*1024**2:
+                    raise ValueError("EasyTier 安装包过大")
+                digest.update(chunk)
+                file.write(chunk)
+        if digest.hexdigest() != package["sha256"]:
+            raise ValueError("EasyTier 安装包 SHA-256 校验失败")
+        file.seek(0)
+        required = {"easytier-core", "easytier-cli"}
+        with tarfile.open(fileobj=file, mode="r:gz") as tar:
+            for entry in tar:
+                name = entry.name.removeprefix("./").removeprefix("easytier-agent/")
+                if name not in ("bin/easytier-core", "bin/easytier-cli"):
+                    continue
+                binary = name[4:]
+                if binary not in required or not entry.isfile() or not 0 < entry.size <= 100*1024**2:
+                    raise ValueError("EasyTier 安装包文件无效")
+                with tar.extractfile(entry) as src, (folder/binary).open("xb") as dest:
+                    shutil.copyfileobj(src, dest, 256*1024)
+                (folder/binary).chmod(0o700)
+                required.remove(binary)
+        if required:
+            raise ValueError("EasyTier 安装包缺少 Core 或 CLI")
+
+
+def runtime_paths(slot):
+    if slot not in ("runtime-a", "runtime-b"):
+        raise ValueError("无效的 EasyTier 版本目录")
+    folder = UPDATES/slot
+    if folder.is_symlink() or (folder.exists() and getattr(folder.lstat(),"st_file_attributes",0) & 0x400):
+        raise ValueError("EasyTier 目录不能是链接")
+    ext = ".exe" if os.name == "nt" else ""
+    return [folder/("easytier-"+name+ext) for name in ("core","cli")]
+
+
+def prepare_runtime(record, plan, force, token):
+    # Runtime slots alternate independently of Agent releases. A config-only
+    # update never has to copy, download or overwrite the active binaries.
+    current = UPDATES/"current.json"
+    active = json.loads(current.read_bytes()).get("runtime") if current.is_file() else None
+    record["runtime"] = active
+    if os.name == "nt":
+        # Use the signed-off Windows installer's pinned upstream ZIP and DLLs.
+        target_version = release_version("2.6.4")
+    else:
+        target = linux_target()
+        package = plan["packages"].get(target, {})
+        target_version = release_version(package.get("core"))
+        if target_version != release_version(package.get("cli")):
+            raise ValueError("目标 Core 与 CLI 版本不匹配")
+    core = binary_version(CORE_BIN,"easytier-core",upgrading=True) if not force else None
+    cli = binary_version(CLI_BIN,"easytier-cli",upgrading=True) if not force else None
+    action = runtime_action(core, cli, target_version, force)
+    log(f"EasyTier update: {action}, local=({core}, {cli}), target={target_version}")
+    record["easytier"] = action
+    if action not in ("forced","updated"):
+        return
+    slot = "runtime-b" if active == "runtime-a" else "runtime-a"
+    folder = UPDATES/slot
+    if folder.exists():
+        runtime_paths(slot)
+        shutil.rmtree(folder)
+    folder.mkdir(mode=0o700)
+    if os.name == "nt":
+        import runpy
+        installer = runpy.run_path(str(UPDATES.parent/"windows.py"))
+        for name, data in installer["download"]().items():
+            atomic_write_bytes(folder/name, data)
+    else:
+        fetch_linux_pair(folder, record["id"], target, package, token)
+    for binary in runtime_paths(slot):
+        result = subprocess.run([binary,"--version"],capture_output=True,text=True,timeout=10)
+        if result.returncode or release_version(result.stdout) != target_version:
+            raise ValueError(binary.name+" 版本或启动校验失败")
+    record["runtime"] = slot
+
+
+def prepare_settings(record, payload, token):
+    plan = payload["plan"]
+    check_panel(plan, record["id"])
+    prepare_runtime(record, plan, payload["force"], token)
+    record["settings"] = dict(ET_PANEL_URL=plan["panel_url"], communication=plan["communication"])
+
+
+def activate_update():
+    global SERVER_URL, CORE_BIN, CLI_BIN, POLL_INTERVAL
+    if not UPDATES or Path(__file__).parent not in (UPDATES/"a", UPDATES/"b"):
+        return {}
+    for filename in ("trial.json", "current.json"):
+        path = UPDATES/filename
+        if not path.is_file():
+            continue
+        record = json.loads(path.read_bytes())
+        if Path(__file__).parent != UPDATES/record["slot"]:
+            continue
+        if filename == "trial.json" and "settings" not in record:
+            # v1.0.2 staged only Agent files. Recover its claim using the old
+            # address exactly once, before starting Core or sending a heartbeat.
+            token = TOKEN_FILE.read_text().strip()
+            with upgrade_get(SERVER_URL, record["id"], "plan", token) as response:
+                payload = json.loads(response.read(65536))
+            prepare_settings(record, payload, token)
+            atomic_write_bytes(path, json.dumps(record).encode())
+        settings = record["settings"]
+        SERVER_URL = settings["ET_PANEL_URL"]
+        communication = settings["communication"]
+        POLL_INTERVAL = communication["poll"]
+        if record.get("runtime"):
+            CORE_BIN, CLI_BIN = runtime_paths(record["runtime"])
+        os.environ.update(ET_PANEL_URL=SERVER_URL, ET_AGENT_POLL_INTERVAL=str(POLL_INTERVAL),
+                          ET_EASYTIER_CORE_BIN=str(CORE_BIN), ET_EASYTIER_CLI_BIN=str(CLI_BIN))
+        return communication
+    return {}
+
+
 def stage_upgrade(command,proc):
     if not can_upgrade():
         raise RuntimeError("自动升级需要 HTTPS 和新版节点安装器")
@@ -1036,6 +1236,7 @@ def stage_upgrade(command,proc):
                           capture_output=True,timeout=15)
     if result.returncode or result.stdout.strip()!=target.encode():
         raise RuntimeError("新 Agent 版本或启动检查失败，保留当前版本")
+    prepare_settings(record, payload, TOKEN_FILE.read_text().strip())
     atomic_write_bytes(UPDATES/"pending.json",json.dumps(record).encode())
 
 
@@ -1049,7 +1250,8 @@ def finish_upgrade(token,proc):
         if record.get("running") and not core_is_running(proc) and allowed_configs(quota()) and not (STATE_DIR/"manual-stop").exists():
             raise RuntimeError("等待 Core 恢复后确认升级")
         atomic_write_bytes(UPDATES/"current.json",trial.read_bytes())
-        report_command(token,record["id"],"succeeded",{"version":VERSION})
+        report_command(token,record["id"],"succeeded",dict(version=VERSION, panel_url=SERVER_URL,
+                       easytier=record["easytier"]))
     else:
         report_command(token,record["id"],"failed",{"error":"新版启动未完成，已恢复原版本","version":VERSION})
     trial.unlink()
@@ -1082,7 +1284,8 @@ def launch():
 
 
 def can_retire():
-    return (os.environ.get('ET_REMOTE_REMOVE')=='1' and
+    # Legacy privileged uninstall helpers are pinned to the installation URL.
+    return (os.environ.get('ET_REMOTE_REMOVE')=='1' and (SERVER_URL == INSTALL_URL or os.getenv("ET_DYNAMIC_REMOVE")=="1") and
             (SERVER_URL.startswith('https://') or os.name!='nt' and urllib.parse.urlsplit(SERVER_URL).hostname in ('127.0.0.1','localhost','::1')))
 
 
@@ -1107,7 +1310,7 @@ def send_heartbeat(token: str, proc: subprocess.Popen | None) -> subprocess.Pope
     trial=UPDATES/"trial.json" if UPDATES else None
     response = communicate("POST","/agent/v1/heartbeat",token,{
         "upgrade_id":json.loads(trial.read_bytes())["id"] if trial and trial.is_file() else None,
-        "can_retire":can_retire(),"can_upgrade":can_upgrade(),
+        "panel_url":SERVER_URL, "can_retire":can_retire(),"can_upgrade":can_upgrade(),
         "hostname":hostname(),"os":sys.platform,"agent_version":VERSION,
         "core_version":core_version(),"cli_version":cli_version(),"core_running":running,
         "instances":reports,
@@ -1297,6 +1500,11 @@ def handle_signal(signum, frame) -> None:
 
 def main() -> int:
     global CORE_BIN, CLI_BIN, LINK
+    try:
+        communication = activate_update()
+    except Exception as exc:
+        log(f"Upgrade preparation failed, restarting previous slot: {exc}")
+        return 1
     if not SERVER_URL:
         log("ET_PANEL_URL is required")
         return 2
@@ -1325,6 +1533,7 @@ def main() -> int:
     else:
         log("No managed instances yet; waiting for configuration deployment")
     LINK=Channel(token)
+    LINK.update(communication)
     last_poll=0.0
     last_heartbeat = 0.0
     retries = 0
@@ -1358,6 +1567,9 @@ def main() -> int:
             if trial_started is not None and time.monotonic()-trial_started>120:
                 log("Upgrade confirmation timed out; restarting")
                 break
+        if trial_started is not None:
+            LINK.wait(0.5)
+            continue
         try:
             command=None
             if LINK.wake or time.monotonic()-last_poll >= (max(60,LINK.config['poll']) if LINK.ws else LINK.config['poll']):

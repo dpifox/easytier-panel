@@ -360,7 +360,7 @@ def options(args, old):
     elif args.manual:
         require(len(args.manual)<=2,"--manual 只接受端口和可选外部地址")
         port, url, domain = args.manual[0], (args.manual+[""])[1], ""
-    settings = access.validate(dict(port=port,url=url,domain=domain,ttl=old.get("TOKEN_TTL_HOURS",12),
+    settings = access.validate(dict(port=port,url=url,domain=domain,old_domain=old.get("OLD_AGENT_DOMAIN","") if domain==old.get("PANEL_DOMAIN") else "",ttl=old.get("TOKEN_TTL_HOURS",12),
                                     backup_hour=old.get("BACKUP_HOUR",3)))
     return settings,name,password
 

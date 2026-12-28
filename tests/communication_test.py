@@ -151,7 +151,7 @@ with tempfile.TemporaryDirectory() as td:
                 state=home/'state'
                 state.mkdir(parents=True)
                 (home/'.etcc-agent').write_text(json.dumps(dict(machine=mid)))
-                with patch.object(agent,'SERVER_URL',base),patch.object(agent,'STATE_DIR',state),patch.dict(os.environ,ET_REMOTE_REMOVE='1'):
+                with patch.object(agent,'SERVER_URL',base),patch.object(agent,'INSTALL_URL',base),patch.object(agent,'STATE_DIR',state),patch.dict(os.environ,ET_REMOTE_REMOVE='1'):
                     agent.request_removal(cmd)
                 from contextlib import nullcontext
                 with patch.object(node,'main') as cleanup,patch.object(node,'node_home',return_value=nullcontext(home)),patch.object(os,'geteuid',return_value=0),patch.object(sys,'argv',[]):

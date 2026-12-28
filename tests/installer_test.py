@@ -191,7 +191,11 @@ finally:print("proxy stopped", flush=True)
     run(ROOT/"install.sh","--dir",folder,"--manual",str(port),"--caddy",proxy)
     token=call(url,"/api/auth/login","POST",dict(username="admin",password=PASSWORD))[2]["token"]
     settings=api("/api/system/access")
-    assert api("/api/system/access",dict(settings,domain="panel.example.test"),"PUT")["https"]
+    migrated=api("/api/system/access",dict(settings,domain="panel.example.test",old_domain="old.example.test"),"PUT")
+    assert migrated["https"] and migrated["old_domain"]=="old.example.test"
+    migration=(folder/"data/caddy/Caddyfile.migration").read_text()
+    assert "handle /agent/v1/*" in migration and "respond 404" in migration
+    assert api("/api/system/access",dict(migrated,old_domain=""),"PUT")["old_domain"]==""
     run(folder/"start.sh")
     assert api("/api/system/access")["https"]
     with (folder/"data/panel.lock").open("r") as lock, (folder/"data/panel.log").open() as log:
@@ -205,7 +209,10 @@ finally:print("proxy stopped", flush=True)
         shutil.rmtree(folder)
         wait_for(released)
         assert offline(url)
-        assert log.read().count("proxy stopped")==2
+        # Removing the migration domain restarts the proxy once, then the
+        # service restart and final directory deletion each stop it again.
+        events=log.read()
+        assert events.count("proxy started")==events.count("proxy stopped")==3, events
     time.sleep(.5)
     assert not folder.exists() and sentinel.read_text()=="keep"
     assert not (work/"unexpected").exists()

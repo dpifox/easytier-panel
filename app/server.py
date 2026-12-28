@@ -41,7 +41,7 @@ if os.environ.get("ET_CONFIG"):
         if key in access.KEYS or key=="JWT_SECRET":
             os.environ[key]=value
 
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 NATIVE = os.getenv("ET_NATIVE")=="1"
 STOP = threading.Event()
 ROOT = Path(__file__).resolve().parent
@@ -299,7 +299,7 @@ def init_db() -> None:
         "node_instances":{"reserved_ip":"TEXT NOT NULL DEFAULT ''","bound":"INTEGER NOT NULL DEFAULT 1"},
         "users": {"token_version": "INTEGER NOT NULL DEFAULT 0"},
         "agent_commands":{"claim_key":"TEXT"},
-        "machines": {"can_upgrade":"INTEGER NOT NULL DEFAULT 0","transport":"TEXT NOT NULL DEFAULT ''","can_retire":"INTEGER NOT NULL DEFAULT 0","notes":"TEXT NOT NULL DEFAULT ''", "cli_version": "TEXT NOT NULL DEFAULT ''"},
+        "machines": {"agent_url":"TEXT NOT NULL DEFAULT ''","can_upgrade":"INTEGER NOT NULL DEFAULT 0","transport":"TEXT NOT NULL DEFAULT ''","can_retire":"INTEGER NOT NULL DEFAULT 0","notes":"TEXT NOT NULL DEFAULT ''", "cli_version": "TEXT NOT NULL DEFAULT ''"},
         "agent_packages": {
             "has_core": "INTEGER NOT NULL DEFAULT 0",
             "has_cli": "INTEGER NOT NULL DEFAULT 0",
@@ -911,14 +911,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def api_machines(self, con: sqlite3.Connection, user_id: str, method: str) -> None:
         team_id = self.require_team_role(con,user_id,ROLES)
         if method == "GET":
-            rows = con.execute("""SELECT id,name,notes,hostname,os,created_at,transport,can_retire,can_upgrade,
+            rows = con.execute("""SELECT id,name,notes,hostname,os,created_at,transport,can_retire,can_upgrade,agent_url,
               (SELECT status FROM agent_commands c WHERE c.machine_id=machines.id AND c.command_type='upgrade_agent' AND status IN ('pending','running') LIMIT 1) AS upgrading,
               (SELECT status FROM agent_commands c WHERE c.machine_id=machines.id AND c.command_type='uninstall' AND status IN ('pending','running') LIMIT 1) AS retiring,
               CASE WHEN agent_token_hash IS NULL THEN 'unpaired'
                    WHEN last_seen_at IS NULL THEN 'paired'
                    WHEN julianday('now')-julianday(last_seen_at) < ?/86400.0 THEN 'online' ELSE 'offline' END AS agent_status,
               last_seen_at,agent_version,core_version,cli_version,core_running FROM machines WHERE team_id=? ORDER BY created_at DESC,rowid DESC""", (transport.config(con,team_id)["offline"],team_id)).fetchall()
-            self.send_json(200,[dict(r) for r in rows]); return
+            self.send_json(200,[dict(r,upgrade_url=PUBLIC_BASE_URL) for r in rows]); return
         if method == "POST":
             self.require_team_role(con,user_id,("owner","admin","operator"))
             body = self.json_body()
@@ -1524,7 +1524,9 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
         expected_sha = (query.get("sha256") or [""])[0]
         if target not in TARGETS or (expected_sha and not DIGEST.fullmatch(expected_sha)):
             raise ApiError(400, "无效的安装包架构或 SHA-256")
-        team_id = machine["team_id"]
+        self.serve_package(con, machine["team_id"], target, expected_sha)
+
+    def serve_package(self, con, team_id, target, expected_sha):
         if expected_sha:
             row = con.execute(
                 "SELECT * FROM agent_packages WHERE team_id=? AND target=? AND sha256=? LIMIT 1",
@@ -1557,7 +1559,7 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
             available = self.install_packages(con, team_id)
             uploaded = [{**dict(r), "source": "uploaded", "active": available.get(r["target"], {}).get("sha256") == r["sha256"]} for r in rows]
             managed = [
-                {**r, "id": r["sha256"], "has_core": True, "has_cli": True, "core_version": r["tag"],
+                {**r, "id": r["sha256"], "has_core": True, "has_cli": True, "core_version": r["tag"], "cli_version": r["tag"],
                  "active": available.get(r["target"], {}).get("sha256") == r["sha256"]}
                 for r in RUNTIME.status()["packages"]
             ]
@@ -1675,8 +1677,47 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
         (PACKAGE_DIR/package["storage_name"]).unlink(missing_ok=True)
         self.send_json(200,{"status":"deleted"})
 
+    def upgrade_plan(self, con, team):
+        # Freeze settings and package identities on first claim, including WS retries.
+        packages = {}
+        for target, row in self.install_packages(con, team).items():
+            core = row.get("tag") or row.get("core_version")
+            cli = row.get("tag") or row.get("cli_version")
+            if core and cli and (row.get("tag") or (row["has_core"] and row["has_cli"])):
+                packages[target] = dict(core=core, cli=cli, sha256=row["sha256"])
+        return dict(panel_url=PUBLIC_BASE_URL, communication=transport.config(con, team),
+                    packages=packages, proof=secrets.token_hex(32))
+
+    def upgrade_resource(self, con, cid, resource):
+        # A new origin must prove it serves this pending change before receiving
+        # any Agent credentials. The random receipt is never an authorization.
+        row = con.execute("""SELECT machine_id,payload_json FROM agent_commands
+            WHERE id=? AND command_type='upgrade_agent' AND status='running'
+            AND julianday(claimed_at)>julianday('now','-30 minutes')""", (cid,)).fetchone()
+        if not row:
+            raise ApiError(404, "升级任务不存在或已过期")
+        manifest = json.loads(row["payload_json"])
+        plan = manifest.get("plan")
+        if not plan or plan["panel_url"] != PUBLIC_BASE_URL or manifest["version"] != APP_VERSION:
+            raise ApiError(409, "面板地址或版本已变化，请重新下发")
+        if resource == "check":
+            return self.send_json(200, {"proof":plan["proof"]})
+        machine = self.agent_machine(con)
+        if machine["id"] != row["machine_id"]:
+            raise ApiError(403, "升级任务与节点不符")
+        if resource == "plan":
+            # v1.0.2 persists only the two file hashes and the command ID.
+            return self.send_json(200, dict(plan=plan, force=manifest["force"]))
+        if resource not in TARGETS or resource not in plan["packages"]:
+            raise ApiError(404, "目标架构没有可用的升级包")
+        sha = plan["packages"][resource]["sha256"]
+        return self.serve_package(con, machine["team_id"], resource, sha)
+
     def queue_upgrade(self,con,user_id,mid,body):
         team=self.require_team_role(con,user_id,("owner","admin"))
+        force = body.get("force", False)
+        if type(force) is not bool:
+            raise ApiError(400, "force 必须为布尔值")
         if body.get("version",APP_VERSION)!=APP_VERSION:
             raise ApiError(409,"主控版本已变化，请刷新后重试")
         with con:
@@ -1689,12 +1730,12 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
             if con.execute("SELECT 1 FROM agent_commands WHERE machine_id=? AND status IN ('pending','running')",(mid,)).fetchone():
                 raise ApiError(409,"请等待已有节点任务完成")
             cid=uid()
-            manifest=dict(version=APP_VERSION,sha256=upgrade_assets()[0])
+            manifest=dict(version=APP_VERSION,sha256=upgrade_assets()[0],force=force)
             con.execute("""INSERT INTO agent_commands(id,team_id,machine_id,command_type,payload_json,status,created_by,created_at)
                          VALUES(?,?,?,'upgrade_agent',?,'pending',?,?)""",(cid,team,mid,json.dumps(manifest),user_id,utcnow()))
             con.execute("UPDATE machines SET pairing_code_hash=NULL,pairing_expires_at=NULL WHERE id=?",(mid,))
-            audit(con,team,user_id,"upgrade_agent","machine",mid,dict(command_id=cid,version=APP_VERSION))
-        self.send_json(202,dict(command_id=cid,status="queued",version=APP_VERSION))
+            audit(con,team,user_id,"upgrade_agent","machine",mid,dict(command_id=cid,version=APP_VERSION,force=force))
+        self.send_json(202,dict(command_id=cid,status="queued",version=APP_VERSION,force=force))
 
     def api_machine_action(self, con: sqlite3.Connection, user_id: str, machine_id: str) -> None:
         body = self.json_body(); action = str(body.get("action", ""))
@@ -1988,13 +2029,16 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
                     if payload['delete']:
                         self.erase_machine(con,row['team_id'],mid,row['created_by'])
                     else:
-                        con.execute("UPDATE machines SET agent_token_hash=NULL,agent_status='unpaired',core_running=0,can_retire=0,can_upgrade=0,transport='' WHERE id=?",(mid,))
+                        con.execute("UPDATE machines SET agent_token_hash=NULL,agent_status='unpaired',agent_url='',core_running=0,can_retire=0,can_upgrade=0,transport='' WHERE id=?",(mid,))
                 audit(con,row['team_id'],row['created_by'],'uninstall_'+phase,'machine',mid)
             else:
                 raise ApiError(409,"Invalid phase")
         self.send_json(200,dict(status=phase))
 
     def agent_api(self, con: sqlite3.Connection, path: str, method: str) -> None:
+        upgrade = re.fullmatch(r"/agent/v1/upgrades/([a-f0-9-]{36})/([a-z0-9_-]+)",path)
+        if upgrade and method == "GET":
+            return self.upgrade_resource(con, *upgrade.groups())
         if path == "/agent/v1/pair" and method == "POST":
             body = self.json_body(); code = str(body.get("pairing_code", ""))
             if not code: raise ApiError(400,"Missing pairing code")
@@ -2003,7 +2047,7 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
             if not machine: raise ApiError(401,"配对码无效或已过期")
             agent_token = secrets.token_hex(32)
             with con:
-                paired = con.execute("UPDATE machines SET agent_token_hash=?,can_retire=0,can_upgrade=0,transport='',last_seen_at=NULL,core_version='',cli_version='',core_running=0,pairing_code_hash=NULL,pairing_expires_at=NULL,hostname=CASE WHEN ?='' THEN hostname ELSE ? END,os=CASE WHEN ?='' THEN os ELSE ? END,agent_version=? WHERE id=? AND pairing_code_hash=?",(hashlib.sha256(agent_token.encode()).hexdigest(),str(body.get("hostname","")),str(body.get("hostname","")),str(body.get("os","")),str(body.get("os","")),str(body.get("agent_version","")),machine["id"],code_hash))
+                paired = con.execute("UPDATE machines SET agent_token_hash=?,can_retire=0,can_upgrade=0,transport='',agent_url='',last_seen_at=NULL,core_version='',cli_version='',core_running=0,pairing_code_hash=NULL,pairing_expires_at=NULL,hostname=CASE WHEN ?='' THEN hostname ELSE ? END,os=CASE WHEN ?='' THEN os ELSE ? END,agent_version=? WHERE id=? AND pairing_code_hash=?",(hashlib.sha256(agent_token.encode()).hexdigest(),str(body.get("hostname","")),str(body.get("hostname","")),str(body.get("os","")),str(body.get("os","")),str(body.get("agent_version","")),machine["id"],code_hash))
                 if paired.rowcount != 1:
                     raise ApiError(401, "配对码无效或已过期")
             transport.invalidate()
@@ -2013,14 +2057,15 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
             with con:
                 con.execute("BEGIN IMMEDIATE")
                 machine=self.agent_machine(con)
-                con.execute("UPDATE machines SET transport=?,can_retire=?,can_upgrade=? WHERE id=?",("ws" if getattr(self,"is_ws",False) else "http",int(body.get("can_retire") is True),int(body.get("can_upgrade") is True),machine["id"]))
+                agent_url = str(body.get("panel_url") or "")[:1024]
+                con.execute("UPDATE machines SET agent_url=?,transport=?,can_retire=?,can_upgrade=? WHERE id=?",(agent_url,"ws" if getattr(self,"is_ws",False) else "http",int(body.get("can_retire") is True),int(body.get("can_upgrade") is True),machine["id"]))
                 con.execute("UPDATE machines SET hostname=?,os=?,agent_version=?,core_version=?,cli_version=?,core_running=?,agent_status='online',last_seen_at=? WHERE id=?",(str(body.get("hostname","")),str(body.get("os","")),str(body.get("agent_version","")),str(body.get("core_version") or ""),str(body.get("cli_version") or ""),1 if body.get("core_running") else 0,now,machine["id"]))
                 # Bind the heartbeat to this trial, including same-version reinstalls.
                 trial=body.get("upgrade_id")
                 if isinstance(trial,str) and trial:
                     con.execute("""UPDATE agent_commands SET result_json=? WHERE id=? AND machine_id=?
                         AND command_type='upgrade_agent' AND status='running'""",
-                        (json.dumps({"heartbeat":body.get("agent_version")}),trial,machine["id"]))
+                        (json.dumps({"heartbeat":body.get("agent_version"),"panel_url":agent_url}),trial,machine["id"]))
                 for report in body.get("instances",[]):
                     instance_id = str(report.get("instance_id","")); instance_name = str(report.get("instance_name",""))
                     inst = con.execute("SELECT id FROM node_instances WHERE id=? AND machine_id=? AND instance_name=?",(instance_id,machine["id"],instance_name)).fetchone()
@@ -2064,13 +2109,19 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
                     hashes,files=upgrade_assets()
                     manifest=json.loads(row["payload_json"])
                     error=upgrade_error(machine)
-                    if error or manifest!=dict(version=APP_VERSION,sha256=hashes):
+                    if (error or manifest.get("version") != APP_VERSION or manifest.get("sha256") != hashes
+                            or type(manifest.get("force")) is not bool):
                         result=json.dumps({"error":error or "主控升级包已变化，请重新下发"},ensure_ascii=False)
                         con.execute("UPDATE agent_commands SET status='failed',completed_at=?,result_json=? WHERE id=?",(utcnow(),result,row["id"]))
                         row=None
+                    elif "plan" not in manifest:
+                        manifest["plan"] = self.upgrade_plan(con, machine["team_id"])
+                        con.execute("UPDATE agent_commands SET payload_json=? WHERE id=?",
+                                    (json.dumps(manifest), row["id"]))
             # Commit expiry and claims before any network write, including an empty queue.
             command=None if row is None else {"id":row["id"],"command_type":row["command_type"],"payload":json.loads(row["payload_json"] or "{}")}
             if command and command["command_type"]=="upgrade_agent":
+                command["payload"]=manifest
                 command["payload"]["files"]={k:base64.b64encode(v).decode("ascii") for k,v in files.items()}
             self.send_json(200,{"command":command}); return
         m = re.fullmatch(r"/agent/v1/commands/([^/]+)/result",path)
@@ -2090,10 +2141,15 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
                 raise ApiError(409,"Command not claimed")
             result = body.get("result",{}) if isinstance(body.get("result",{}),dict) else {"detail":str(body.get("result"))}
             if row["command_type"]=="upgrade_agent" and status=="succeeded":
-                target=json.loads(row["payload_json"])["version"]
-                if (result.get("version")!=target or machine["agent_version"]!=target or
-                    json.loads(row["result_json"]).get("heartbeat")!=target):
-                    raise ApiError(409,"请等待目标版本节点心跳")
+                manifest = json.loads(row["payload_json"])
+                target = manifest["version"]
+                receipt = json.loads(row["result_json"] or "{}")
+                url = manifest.get("plan", {}).get("panel_url")
+                if (result.get("version") != target or machine["agent_version"] != target or
+                        receipt.get("heartbeat") != target or not url or receipt.get("panel_url") != url or
+                        result.get("panel_url") != url or (manifest["force"] and result.get("easytier") != "forced")):
+                    raise ApiError(409,"请等待目标版本节点从新地址确认升级")
+                result.update(core_version=machine["core_version"], cli_version=machine["cli_version"])
             now = utcnow()
             with con:
                 con.execute("UPDATE agent_commands SET status=?,result_json=?,completed_at=? WHERE id=?",(status,json.dumps(result,ensure_ascii=False)[:16000],now,command_id))
@@ -2174,6 +2230,14 @@ def upgrade_error(machine):
     current=tuple(map(int,version.split("."))) if re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6}){2}",version) else ()
     if not machine["can_upgrade"] or current<(1,0,2):
         return "当前节点不支持自动升级，请在原主机手动升级到 v1.0.2 或更高版本，使用 HTTPS 连接后等待心跳"
+    try:
+        u = urllib.parse.urlsplit(PUBLIC_BASE_URL)
+        if (len(PUBLIC_BASE_URL) > 1024 or not u.hostname or u.hostname == "panel.example.com" or u.port == 0 or
+                not re.fullmatch(r"https?://[a-zA-Z0-9.:\[\]-]+(?:/[\w./~-]*)?",PUBLIC_BASE_URL) or
+                (u.scheme != "https" and u.hostname not in ("localhost","127.0.0.1","::1"))):
+            raise ValueError
+    except ValueError:
+        return "请先在访问与域名中设置节点可访问的 HTTPS 地址"
     if current>tuple(map(int,APP_VERSION.split("."))):
         return "节点版本高于主控，不能自动降级"
 
