@@ -11,13 +11,25 @@ const context = {
 };
 vm.createContext(context);
 vm.runInContext(source.slice(0,source.lastIndexOf('(async()=>{'))+
-  '\nthis.ui={reload,state,authView,quotaModal,defaults,nodeList,nodeDetail}',context);
+  '\nthis.ui={reload,state,authView,showChallenge,quotaModal,defaults,nodeList,nodeDetail}',context);
 const {state,authView,reload,defaults}=context.ui;
 (async()=>{
   state.token=process.env.TEST_TOKEN;
   state.me={role:'owner',display_name:'Test',email:'demo@example.test'};
   state.labels={brand:'A < B',nodes:'设备管理'};
   authView();assert.match(app.innerHTML,/A &lt; B/);
+  const captchaBox={},message={},submit={};
+  const form={isConnected:true,querySelector:s=>({'#challenge':captchaBox,'#authMessage':message,'button[type=submit]':submit})[s]};
+  context.ui.showChallenge(form,{captcha:{image:'data:image/png;base64,iVBOR',id:'test'},error:'密码错误'});
+  assert.match(captchaBox.innerHTML,/name="captcha_id" value="test"/);
+  assert.match(captchaBox.innerHTML,/name="captcha"/);
+  assert.match(captchaBox.innerHTML,/换一张/);
+  assert.equal(message.textContent,'密码错误');
+  context.ui.showChallenge(form,{retry_after:125});
+  assert(captchaBox.hidden && submit.disabled && form.blocked);
+  assert.match(message.textContent,/封禁/);
+  context.ui.showChallenge(form,{});
+  assert(!form.blocked && captchaBox.hidden && !message.textContent);
   async function check(hash,needle){
     context.location.hash='#'+hash;
     await reload();
@@ -105,12 +117,14 @@ const {state,authView,reload,defaults}=context.ui;
       ['networks/'+n+'/lans','添加网段'],['networks/'+n+'/links','新建方案'],['networks/'+n+'/topology','网络拓扑'],
       ['networks/'+n+'/instance/'+i,'configBuilder'],['networks/'+n+'/instance/'+i+'/traffic','Peer 连接'],
       ['traffic','节点总量'],['settings','界面名称'],['settings/access','本地监听端口'],['networks/topology','全部网段'],['networks/topology/'+n,'全部网段'],['settings/account','更新密码'],
-      ['settings/communication','communicationForm'],['settings/packages','runtimeForm'],['settings/storage','cleanup_percent'],['settings/users','添加成员'],
+      ['settings/security','captcha_after'],['settings/communication','communicationForm'],['settings/packages','runtimeForm'],['settings/storage','cleanup_percent'],['settings/users','添加成员'],
       ['settings/labels','labelsForm']
     ])await check(hash,needle);
     state.labels={brand:'A < B',nodes:'设备管理'};
   }
   state.me.role='viewer';
+  await check('settings','个人账户');
+  assert(!app.innerHTML.includes('settings/security'));
   await check('nodes','查看详情');
   assert(!app.innerHTML.includes('data-action="node"'));
   const inputs=Object.fromEntries(['instance_name','ipv4','network_name','network_secret','listeners','peers','disable_p2p'].map(k=>[k,{value:''}]));

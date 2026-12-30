@@ -3,11 +3,13 @@ import datetime as dt
 import json
 import os
 import re
+import stat
+from pathlib import Path
 import threading
 
 MIB = 1024 ** 2
 CLEAN_LOCK = threading.Lock()
-LABELS = set("brand welcome access home nodes networks topology traffic communication settings users packages storage labels account bind config lans links quota activity monitor overview online incoming outgoing total install createNetwork createNode details events".split())
+LABELS = set("brand welcome access security home nodes networks topology traffic communication settings users packages storage labels account bind config lans links quota activity monitor overview online incoming outgoing total install createNetwork createNode details events".split())
 # default, minimum, maximum
 BOUNDS = {
     "database_mb": (int(os.getenv("DATABASE_MAX_SIZE_MB", "512")), 64, 8192),
@@ -148,6 +150,50 @@ def blocked(groups):
 def db_used(con):
     return (con.execute("PRAGMA page_count").fetchone()[0] -
             con.execute("PRAGMA freelist_count").fetchone()[0]) * con.execute("PRAGMA page_size").fetchone()[0]
+
+
+def private_file(path, *, dir_fd=None):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+            raise ValueError(f"文件类型、链接数或所有者异常 {path}")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
+def private_files(database):
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        private_file(database.with_name(database.name + suffix))
+
+
+BACKUP_FILE = re.compile(r"data-\d{8}-\d{6}(-\d{6})?\.(db|partial)(-wal|-shm|-journal)?")
+
+
+def secure_backups(folder):
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or info.st_mode & stat.S_ISVTX or folder.resolve() in (
+                Path.home(), folder.resolve().parent):
+            raise ValueError(f"请指定当前用户独占的备份目录 {folder}")
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            # Never change a shared directory passed via BACKUP_DIR.
+            if any(not BACKUP_FILE.fullmatch(name)
+                   for name in os.listdir(fd)):
+                raise ValueError(f"备份目录含其他文件，请先手动设置 0700 权限 {folder}")
+            os.fchmod(fd, 0o700)
+        for name in os.listdir(fd):
+            if BACKUP_FILE.fullmatch(name):
+                private_file(name, dir_fd=fd)
+    finally:
+        os.close(fd)
 
 
 def backups(folder):

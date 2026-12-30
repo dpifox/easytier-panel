@@ -7,7 +7,7 @@ async function api(path, opts={}){
   const headers = new Headers(opts.headers||{}); if(state.token) headers.set('Authorization',`Bearer ${state.token}`);
   if(opts.body && !(opts.body instanceof FormData) && !headers.has('Content-Type')) headers.set('Content-Type','application/json');
   const res=await fetch(path,{...opts,headers}); const text=await res.text(); let data={}; try{data=text?JSON.parse(text):{}}catch{}
-  if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), {status: res.status});
+  if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), {status: res.status, data});
   if(path==='/api/machines')state.panelVersion=res.headers.get('X-ETCC-Version')||state.panelVersion;
   return data;
 }
@@ -53,7 +53,7 @@ function renderPackages() {
   const upload = canUpload ? `<details class="package-upload">
     <summary>上传自定义 Agent 包</summary>
     <form id="packageForm" class="form-grid">
-      <div class="field"><label for="packageVersion">包版本（与 manifest.json 一致）</label><input id="packageVersion" name="version" value="1.0.3" required></div>
+      <div class="field"><label for="packageVersion">包版本（与 manifest.json 一致）</label><input id="packageVersion" name="version" value="1.0.4" required></div>
       <div class="field"><label for="packageArch">目标架构</label><select id="packageArch" name="target">
         ${Object.entries(architectureNames).map(([target, label]) => `<option value="${target}">${label}</option>`).join('')}
       </select></div>
@@ -237,6 +237,23 @@ function topologyPage(){
  '<section class="panel">'+filter+links.map(l=>'<div class="row item">'+esc(l.network_a_name)+' ↔ '+esc(l.network_b_name)+' · '+esc(l.gateway_machine_name)+badge(l.status)+'</div>').join('')+'</section>'+
  (shown.map(t=>'<section class="panel">'+panelHead(t.name,t.cidr||t.network_name,link('networks/'+t.id,'查看网络'))+
  (t.instances.length?topologySvg(t)+t.instances.map(i=>'<div class="item"><b>'+esc(i.instance_name)+'</b> · '+esc(i.virtual_ipv4)+'<p>'+i.peers.map(p=>esc(p.hostname||p.peer_id)+' · '+esc(p.mode)).join('　')+'</p></div>').join(''):empty('等待绑定节点'))+'</section>').join('')||empty('请先添加主网络'));
+}
+function securityPage(){
+ const {settings:c,client_ip,peer_ip,blocked}=state.security;
+ const limit=(k,t,min,max)=>field(k,t,c[k],`type="number" min="${min}" max="${max}" step="1" required`);
+ const ips=(k,t,hint)=>`<label class="field">${t}<textarea name="${k}" rows="3" maxlength="4096" spellcheck="false" placeholder="${hint}">${esc(c[k].split(',').join('\n'))}</textarea></label>`;
+ return '<form id="securityForm"><section class="panel">'+
+ panelHead('登录失败保护','按来源 IP 累计，登录成功后清零。共用出口 IP 的用户共用次数。')+
+ '<div class="form-grid">'+limit('captcha_after','失败几次后要求验证码',1,49)+limit('ban_after','累计失败几次立即封禁',2,50)+
+ limit('window_minutes','统计最近多少分钟',1,1440)+limit('ban_minutes','封禁时长（分钟）',1,10080)+'</div>'+
+ '<p>验证码为 5 位数字，2 分钟内有效。提交后失效，缺填或输错也计一次失败。封禁只限制新登录。</p></section>'+
+ '<section class="panel">'+panelHead('管理入口来源限制',`当前客户端 IP 为 ${client_ip}，直连地址为 ${peer_ip}。`)+
+ '<div class="form-grid">'+ips('trusted_proxies','可信反向代理','留空则忽略转发头')+ips('allow_ips','管理 IP 白名单','留空则不限制管理来源')+'</div>'+
+ '<p>每行填写一个 IPv4、IPv6 地址或 CIDR 网段。仅信任直接连接面板的代理，请让代理覆盖 X-Forwarded-For。面板只取最右侧地址。无代理直连时请清空可信代理。</p>'+
+ '<p>白名单覆盖管理页面及管理 API。启用前请核对客户端 IP，确保白名单包含自己的办公或 VPN 出口。节点通信、安装脚本和健康检查不受影响。</p>'+
+ formEnd('保存登录安全设置')+'</section></form>'+
+ '<section class="panel">'+panelHead('临时封禁','最多显示 100 条，按解封时间排序。',btn('refresh','刷新'))+
+ table(['来源 IP','自动解封时间','操作'],blocked.map(r=>[esc(r.ip),date(r.blocked_until*1000),btn('unblock','解封',r.ip,'secondary small')]),'当前没有封禁的 IP')+'</section>';
 }
 function accessPage(){
  const a=state.access;
@@ -463,7 +480,7 @@ function setTomlFlag(text,key,value){
 
 const defaults = {
   brand:'EasyTier',welcome:'欢迎回来',home:'概览',nodes:'节点管理',networks:'主网络',traffic:'流量统计',
-  settings:'系统设置',communication:'节点通信设置',access:'访问与域名',users:'团队成员',packages:'安装包与更新',storage:'存储与清理',labels:'界面名称',account:'个人账户',
+  settings:'系统设置',communication:'节点通信设置',access:'访问与域名',security:'登录安全',users:'团队成员',packages:'安装包与更新',storage:'存储与清理',labels:'界面名称',account:'个人账户',
   bind:'绑定节点',config:'节点配置',lans:'内网网段',links:'网络互通',quota:'流量配额',activity:'命令记录',
   topology:'网络拓扑',overview:'网络概况',online:'在线节点',incoming:'累计接收',outgoing:'累计发送',
   total:'累计流量',install:'安装节点',createNetwork:'新建网络',createNode:'添加节点',details:'基本信息',
@@ -520,7 +537,42 @@ function authView(){
   <form id="authForm">${state.setup?field('team_name','团队名称','我的团队','required')+field('display_name','显示名称','管理员','required'):''}
   ${field('username','用户名或邮箱','','type="text" autocomplete="username" required')}
   ${field('password',state.setup?'密码（至少 12 位）':'密码','',`type="password" autocomplete="${state.setup?'new-password':'current-password'}" minlength="${state.setup?12:1}" required`)}
-  <button class="btn">${state.setup?'创建管理员':'登录'}</button></form></section></div>`;
+  <div id="challenge" hidden></div><p id="authMessage" role="alert"></p>
+  <button type="submit" class="btn">${state.setup?'创建管理员':'登录'}</button></form></section></div>`;
+  if(!state.setup&&$('#authForm'))loadChallenge($('#authForm'));
+}
+function showChallenge(f,data){
+ const box=$('#challenge',f),message=$('#authMessage',f),submit=$('button[type=submit]',f);
+ clearTimeout(f.timer);
+ f.blocked=false;
+ const c=data.captcha;
+ box.hidden=!c;
+ box.innerHTML=c?`<div class="row"><img alt="五位数字验证码" width="168" height="52" src="${esc(c.image)}">${btn('captcha','换一张','','secondary small')}</div>
+   <input type="hidden" name="captcha_id" value="${esc(c.id)}">
+   ${field('captcha','图形验证码（2 分钟有效）','','inputmode="numeric" pattern="[0-9]{5}" maxlength="5" autocomplete="off" required')}`:'';
+ message.textContent=data.error||'';
+ if(data.retry_after){
+   f.blocked=true;
+   submit.disabled=true;
+   const until=Date.now()+1000*data.retry_after;
+   const tick=()=>{
+     if(!f.isConnected)return;
+     const left=Math.max(0,Math.ceil((until-Date.now())/1000));
+     if(!left){f.blocked=false;loadChallenge(f);return}
+     message.textContent='此 IP 已临时封禁，'+Math.floor(left/60)+' 分 '+left%60+' 秒后可重试。';
+     f.timer=setTimeout(tick,1000);
+   };
+   tick();
+ }
+}
+async function loadChallenge(f,refresh=false){
+ if(f.dataset.sending||f.loading)return;
+ f.loading=true;
+ const submit=$('button[type=submit]',f);
+ submit.disabled=true;
+ try{showChallenge(f,await api('/api/auth/challenge'+(refresh?'?refresh=1':'')))}
+ catch(error){showChallenge(f,error.data||{error:error.message})}
+ finally{f.loading=false;submit.disabled=!!f.blocked}
 }
 function showModal(title,body){
   closeModal();
@@ -778,7 +830,8 @@ function storagePage(){
  return `<div class="split"><section class="panel">${panelHead('空间使用',`磁盘可用 ${fmt(s.database_volume_free_bytes)} · 内置包 ${fmt(s.bundle_bytes)}`)}
  ${bar('数据库有效页',s.used_bytes,s.database_limit_bytes)}<small>数据库文件 ${fmt(s.database_bytes)} · WAL ${fmt(s.wal_bytes)}</small>
  ${bar('上传包',s.package_bytes,s.package_limit_bytes)+bar('GitHub 缓存',s.managed_bytes,c.managed_mb*1048576)+bar(`备份 · ${s.backup_count} 份`,s.backup_bytes,s.backup_limit_bytes)}
- <p class="hint">SQLite 清理后空闲页可复用。保留各架构最新包、活动版本和最新备份，空间可能高于目标。</p></section>
+ <p class="hint">SQLite 清理后空闲页可复用。保留各架构最新包、活动版本和最新备份，空间可能高于目标。</p>
+ <p class="hint">本地备份含网络密钥，未加密。目录权限为 0700，备份文件为 0600。导出或异地保存前请先加密。</p></section>
  <section class="panel">${panelHead(c.auto?'已启用自动清理':'自动清理已关闭',s.last.time?'上次执行 '+date(s.last.time):'尚未执行')}
  <p class="hint">达到阈值时依次清理旧采样、已完成命令和审计记录。累计流量和当前配置保留。</p>
  ${s.last.pressure?'<p class="hot">清理后空间仍然偏满，请调高上限或减少保留版本。</p>':''}
@@ -810,11 +863,12 @@ function retireDialog(id,remove){
    remove?'确认删除':'确认远程卸载',id);
 }
 function settingsPage(tab){
- const opts=[...(admin()?[['communication','nodes','连接方式、指令轮询、心跳和流量上报']]:[]),['access','settings','域名、反向代理、端口、登录有效期与备份时间'],['account','users','个人资料与登录密码'],['users','users','团队成员与访问权限'],['packages','packages','Agent、Core、CLI 与更新通道'],['storage','storage','容量、备份与保留策略'],['labels','labels','品牌、导航、模块与按钮文字']];
- if(!tab)return head(label('settings'),panelVersion())+`<section class="panel menu">${opts.filter(([k])=>!['access','labels'].includes(k)||owner()).map(([k,g,d])=>`<a href="#settings/${k}"><i>${icon(g)}</i><div><h2>${L(k)}</h2><small>${d}</small></div>${icon('arrow')}</a>`).join('')}</section>`;
+ const opts=[...(admin()?[['communication','nodes','连接方式、指令轮询、心跳和流量上报']]:[]),['access','settings','域名、反向代理、端口、登录有效期与备份时间'],['security','settings','图形验证码、临时封禁与管理 IP 白名单'],['account','users','个人资料与登录密码'],['users','users','团队成员与访问权限'],['packages','packages','Agent、Core、CLI 与更新通道'],['storage','storage','容量、备份与保留策略'],['labels','labels','品牌、导航、模块与按钮文字']];
+ if(!tab)return head(label('settings'),panelVersion())+`<section class="panel menu">${opts.filter(([k])=>!['access','labels','security'].includes(k)||owner()).map(([k,g,d])=>`<a href="#settings/${k}"><i>${icon(g)}</i><div><h2>${L(k)}</h2><small>${d}</small></div>${icon('arrow')}</a>`).join('')}</section>`;
  let body='';
  if(tab==='communication'&&admin())body=communicationPage();
  else if(tab==='access'&&owner())body=accessPage();
+ else if(tab==='security'&&owner())body=securityPage();
  else if(tab==='labels'&&owner()){
    body=`<section class="panel"><form id="labelsForm">${panelHead('自定义显示文字','留空使用默认名称。修改对所有成员生效。',btn('reset-labels','恢复默认'))}
     ${[['品牌与导航',0,7],['设置与详情',7,20],['指标和操作',20,Object.keys(defaults).length]].map(([t,a,b],j)=>`<details ${j?'':'open'}><summary>${t}</summary><div class="form-grid">${Object.entries(defaults).slice(a,b).map(([k,v])=>field(k,v,state.labels[k]||'',`placeholder="${v}" maxlength="40"`)).join('')}</div></details>`).join('')}
@@ -866,6 +920,7 @@ async function reload(silent=false){
  if(section==='settings'){
    if(id==='communication'&&admin())requests.communication='/api/system/communication';
    if(id==='access'&&owner())requests.access='/api/system/access';
+   if(id==='security'&&owner())requests.security='/api/system/security';
    if(id==='users')requests.users='/api/users';
    if(id==='storage')requests.storage='/api/system/storage';
    if(id==='labels')requests.labels='/api/system/labels';
@@ -1038,6 +1093,12 @@ document.addEventListener('click',async e=>{
       $('meta[name=theme-color]').content=dark()?'#000000':'#ffffff';
       localStorage.setItem('et_theme',document.documentElement.dataset.theme);b.outerHTML=themeButton();return;
    }
+   if(a==='captcha'){await loadChallenge(b.closest('form'),true);return}
+   if(a==='unblock'){
+     if(dirty){toast('请先保存登录安全设置',true);return}
+     if(!confirm('确认解除 '+id+' 的登录封禁？'))return;
+     await send('system/security/unblock',{ip:id});await reload();toast('已解除封禁');return;
+   }
    if(a==='logout')return logout();
    if(a==='close')return closeModal();
    if(a==='refresh'){
@@ -1146,7 +1207,7 @@ document.addEventListener('click',async e=>{
 document.addEventListener('submit',async e=>{
  e.preventDefault();
  const f=e.target,fd=new FormData(f),v=Object.fromEntries(fd),id=f.dataset.item,submit=e.submitter;
- if(f.dataset.sending)return;
+ if(f.dataset.sending||f.blocked||f.loading)return;
  f.dataset.sending='1';if(submit)submit.disabled=true;
  try{
    switch(f.id){
@@ -1171,6 +1232,14 @@ document.addEventListener('submit',async e=>{
        await send('machines/'+id+(remove?'':'/uninstall'),{confirm:v.confirm,uninstall,acknowledge_running},remove?'DELETE':'POST');
        closeModal();dirty=false;history.pushState(null,'','#nodes');await reload();
        toast(uninstall?'卸载已排队，等待节点回执':'主控记录已删除');return;
+     }
+     case 'securityForm':{
+       for(const k of ['captcha_after','ban_after','window_minutes','ban_minutes'])v[k]=Number(v[k]);
+       if(v.captcha_after>=v.ban_after)throw Error('封禁次数必须大于验证码触发次数');
+       if((v.allow_ips.trim()!==state.security.settings.allow_ips.split(',').join('\n')||
+          v.trusted_proxies.trim()!==state.security.settings.trusted_proxies.split(',').join('\n'))&&
+          !confirm('来源限制将立即对所有管理会话生效。确认当前出口 IP 和代理设置正确？'))return;
+       await send('system/security',v,'PUT');break;
      }
      case 'accessForm':{
        if(v.domain&&state.access.domain&&v.domain!==state.access.domain&&!v.old_domain){
@@ -1234,7 +1303,12 @@ document.addEventListener('submit',async e=>{
      state.usage=await api('/api/usage');
    }else{dirty=false;await reload()}
    toast('已保存');
- }catch(error){handleError(error)}finally{delete f.dataset.sending;if(submit)submit.disabled=false}
+ }catch(error){
+   if(f.id==='authForm'&&!state.setup&&error.data){
+     showChallenge(f,error.data);
+     if(!f.blocked)(f.elements.captcha||f.elements.password).select();
+   }else handleError(error);
+ }finally{delete f.dataset.sending;if(submit)submit.disabled=!!f.blocked}
 });
 (async()=>{
  try{

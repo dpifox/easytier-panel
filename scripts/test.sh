@@ -10,6 +10,7 @@ for script in *.sh scripts/*.sh tests/*.sh; do bash -n "$script"; done
 python3 tests/runtime_test.py
 python3 tests/migration_test.py
 python3 tests/smoke_test.py
+python3 tests/login_security_test.py
 python3 tests/communication_test.py
 python3 tests/upgrade_policy_test.py
 python3 tests/upgrade_test.py

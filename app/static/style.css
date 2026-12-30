@@ -255,3 +255,9 @@ dialog .btn{width:100%}
 .node-meta{justify-content:space-between}
 .node-versions span{min-width:0;overflow-wrap:anywhere}
 .node-versions b{font-weight:600;color:var(--ink)}
+#challenge{display:grid;gap:10px}
+#challenge img{border-radius:9px;max-width:62%;height:auto}
+#challenge .btn{margin:0}
+#authMessage{color:var(--red);margin:0}
+#securityForm textarea{font-family:monospace;min-height:88px}
+#securityForm .panel + .panel,#securityForm + .panel{margin-top:18px}

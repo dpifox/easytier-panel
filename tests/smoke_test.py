@@ -334,11 +334,14 @@ def main():
             assert status == 200
             status, _, _ = call(base,f"/api/lan-segments/{lan_id}","DELETE",{},owner)
             assert status == 200
-            # Rate limiting is keyed by client IP and email; use a nonexistent account so the owner is unaffected.
-            for _ in range(8):
-                status, _, _ = call(base,"/api/auth/login","POST",{"email":"blocked@example.test","password":"wrong"})
-                assert status == 401
-            status, _, limited = call(base,"/api/auth/login","POST",{"email":"blocked@example.test","password":"wrong"})
+            # An IP-wide block survives changes of login name, without blocking other clients.
+            for attempt in range(1, 9):
+                status, _, result = call(base,"/api/auth/login","POST",{"email":f"blocked{attempt}@example.test","password":"wrong"},
+                                         headers={"X-Forwarded-For":"192.0.2.40"})
+                assert status == (429 if attempt == 8 else 401), result
+                assert bool(result.get("captcha")) == (3 <= attempt < 8)
+            status, _, limited = call(base,"/api/auth/login","POST",{"email":"blocked@example.test","password":"wrong"},
+                                      headers={"X-Forwarded-For":"192.0.2.40"})
             assert status == 429, limited
             status, _, _ = call(base,"/api/me/password","POST",{"old_password":"Smoke-Test-Strong-Password-2026","new_password":"Smoke-Test-New-Password-2026"},owner)
             assert status == 200

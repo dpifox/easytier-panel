@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "app"))
 from panel_service import PanelService
 import access
+import login_security
 
 FILES = ("app", "agent", "bundle", "deploy", "docs", "scripts", "VERSION",
          "README.md", "CHANGELOG.md", "start.sh", "stop.sh", "status.sh", "uninstall.sh")
@@ -37,6 +38,7 @@ def require(ok, message):
 def setup(directory, values, settings, username, password):
     data = directory / "data"
     data.mkdir(mode=0o700, exist_ok=True)
+    data.chmod(0o700)
     (data/"tmp").mkdir(mode=0o700,exist_ok=True)
     os.environ["SQLITE_TMPDIR"] = str(data/"tmp")
     os.environ.update(DATABASE_PATH=str(data/"data.db"), BACKUP_DIR=str(data/"backups"),
@@ -362,6 +364,11 @@ def options(args, old):
         port, url, domain = args.manual[0], (args.manual+[""])[1], ""
     settings = access.validate(dict(port=port,url=url,domain=domain,old_domain=old.get("OLD_AGENT_DOMAIN","") if domain==old.get("PANEL_DOMAIN") else "",ttl=old.get("TOKEN_TTL_HOURS",12),
                                     backup_hour=old.get("BACKUP_HOUR",3)))
+    security = login_security.Settings.load(old)
+    if settings["PANEL_DOMAIN"]:
+        require(any(login_security.address("127.0.0.1") in n for n in security.proxies),
+                "内置 HTTPS 需要将 127.0.0.1 设为可信代理")
+    settings.update(security.env)
     return settings,name,password
 
 

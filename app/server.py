@@ -7,6 +7,7 @@ import base64
 import os
 import subprocess
 import policy
+import login_security
 import transport
 from contextlib import closing
 import access
@@ -41,7 +42,7 @@ if os.environ.get("ET_CONFIG"):
         if key in access.KEYS or key=="JWT_SECRET":
             os.environ[key]=value
 
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 NATIVE = os.getenv("ET_NATIVE")=="1"
 STOP = threading.Event()
 ROOT = Path(__file__).resolve().parent
@@ -63,10 +64,8 @@ ROLES = ("owner", "admin", "operator", "viewer")
 INSTANCE_COLUMNS = """id,bound,network_id,machine_id,instance_name,virtual_ipv4,reserved_ip,desired_state,observed_state,
                       p2p_policy,config_version,node_peer_id,telemetry_status,telemetry_error,last_telemetry_at"""
 ROLE_RANK = {"viewer": 0, "operator": 1, "admin": 2, "owner": 3}
-LOGIN_GUARD: dict[str, list[float]] = {}
-LOGIN_GUARD_LOCK = threading.Lock()
-LOGIN_WINDOW_SECONDS = 900
-LOGIN_MAX_ATTEMPTS = 8
+LOGIN_GUARD = login_security.Guard()
+SECURITY = login_security.Settings.load({**os.environ, **access.read(access.path)})
 
 if not JWT_SECRET:
     JWT_SECRET = secrets.token_hex(32)
@@ -105,6 +104,9 @@ def password_verify(password: str, encoded: str) -> bool:
         return hmac.compare_digest(actual, b64udata(expected))
     except Exception:
         return False
+
+
+DUMMY_PASSWORD = password_hash(secrets.token_urlsafe(32))
 
 
 def issue_token(user_id: str, token_version: int = 0) -> str:
@@ -156,8 +158,14 @@ def db_connect() -> sqlite3.Connection:
 def init_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     PACKAGE_DIR.mkdir(parents=True, exist_ok=True)
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    if NATIVE:
+        DB_PATH.parent.chmod(0o700)
+        policy.private_file(access.path)
+    policy.secure_backups(BACKUP_DIR)
+    policy.private_files(DB_PATH)
+
     con = sqlite3.connect(DB_PATH, timeout=5)
+    policy.private_files(DB_PATH)
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=FULL")
     con.execute("PRAGMA foreign_keys=ON")
@@ -168,6 +176,10 @@ def init_db() -> None:
       created_at TEXT NOT NULL, disabled INTEGER NOT NULL DEFAULT 0,
       token_version INTEGER NOT NULL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS login_guard (
+      ip TEXT PRIMARY KEY, failures TEXT NOT NULL, blocked_until REAL NOT NULL, expires REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_login_expiry ON login_guard(expires);
     CREATE TABLE IF NOT EXISTS schema_meta (
       key TEXT PRIMARY KEY, value TEXT NOT NULL
     );
@@ -501,7 +513,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         message = fmt % args
         message = re.sub(r"([?&]token=)[^\s&]+", r"\1[redacted]", message)
-        print(f"[{utcnow()}] {self.client_address[0]} {message}", flush=True)
+        source = getattr(self, "client_ip", self.client_address[0])
+        print(f"[{utcnow()}] {source} {message}", flush=True)
 
     def do_OPTIONS(self) -> None:
         # The UI is same-origin behind the user's reverse proxy; do not reflect arbitrary CORS origins.
@@ -519,6 +532,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if status==429 and isinstance(data, dict) and data.get("retry_after"):
+            self.send_header("Retry-After", str(data["retry_after"]))
         if status==200 and self.path=="/api/machines":
             # Existing dashboard refresh also picks up a panel upgraded in another tab.
             self.send_header("X-ETCC-Version", APP_VERSION)
@@ -555,8 +570,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise ApiError(413, "Request body too large")
         return self.rfile.read(length) if length else b""
 
-    def json_body(self) -> dict:
-        raw = self.read_body()
+    def json_body(self, limit=MAX_BODY) -> dict:
+        raw = self.read_body(limit)
         try:
             value = json.loads(raw or b"{}")
         except Exception:
@@ -627,6 +642,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
         method = self.command
         try:
+            # Keep node provisioning, heartbeats and health probes independent of admin IPs.
+            if not path.startswith("/agent/v1/") and path not in ("/install.sh", "/install.ps1", "/uninstall.sh", "/health"):
+                self.security = SECURITY
+                try:
+                    self.client_ip = self.security.client(self.client_address[0], self.headers)
+                except ValueError:
+                    raise ApiError(403, "此来源无权访问管理面板，请检查 IP 白名单及反向代理")
             if path=="/agent/v1/ws" and method=="GET":
                 with closing(db_connect()) as db:
                     machine=self.agent_machine(db)
@@ -665,6 +687,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try:
                 if method == "POST" and path == "/api/bootstrap":
                     self.api_bootstrap(con); return
+                if method == "GET" and path == "/api/auth/challenge":
+                    self.send_json(*LOGIN_GUARD.attempt(con, self.client_ip, self.security.values, None, None,
+                                                        query.get("refresh") == ["1"]))
+                    return
                 if method == "POST" and path == "/api/auth/login":
                     self.api_login(con); return
                 if path=="/agent/v1/retire" and method=="POST":
@@ -742,6 +768,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.api_change_password(con, user_id); return
                 if path == "/api/agent-packages":
                     self.api_packages(con, user_id, method); return
+                if path in ("/api/system/security", "/api/system/security/unblock"):
+                    self.api_security(con, user_id, path, method); return
                 if path == "/api/system/access":
                     self.api_access(con,user_id,method); return
                 if path == "/api/system/easytier":
@@ -857,27 +885,55 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_json(201, {"token": issue_token(user_id, 0)})
 
     def api_login(self, con: sqlite3.Connection) -> None:
-        body = self.json_body()
+        body = self.json_body(16384)
         email = str(body.get("username") or body.get("email", "")).strip().lower()
         password = str(body.get("password", ""))
-        key = hashlib.sha256((self.client_address[0] + "|" + email).encode()).hexdigest()
-        now = time.monotonic()
-        with LOGIN_GUARD_LOCK:
-            for old_key in list(LOGIN_GUARD):
-                LOGIN_GUARD[old_key] = [t for t in LOGIN_GUARD[old_key] if now - t < LOGIN_WINDOW_SECONDS]
-                if not LOGIN_GUARD[old_key]:
-                    LOGIN_GUARD.pop(old_key, None)
-            attempts = LOGIN_GUARD.get(key, [])
-            if len(attempts) >= LOGIN_MAX_ATTEMPTS:
-                raise ApiError(429, "Too many login attempts; try again in 15 minutes")
-        user = con.execute("SELECT id,password_hash,disabled,token_version FROM users WHERE email=?", (email,)).fetchone()
-        if not user or user["disabled"] or not password_verify(password, user["password_hash"]):
-            with LOGIN_GUARD_LOCK:
-                LOGIN_GUARD.setdefault(key, []).append(now)
-            raise ApiError(401, "邮箱或密码错误")
-        with LOGIN_GUARD_LOCK:
-            LOGIN_GUARD.pop(key, None)
-        self.send_json(200, {"token": issue_token(user["id"], user["token_version"])})
+        def authenticate():
+            user = con.execute("SELECT id,password_hash,disabled,token_version FROM users WHERE email=?", (email,)).fetchone()
+            # Keep password verification cost comparable for unknown and disabled users.
+            valid = password_verify(password, user["password_hash"] if user else DUMMY_PASSWORD)
+            if valid and user and not user["disabled"]:
+                return issue_token(user["id"], user["token_version"])
+        self.send_json(*LOGIN_GUARD.attempt(con, self.client_ip, self.security.values, body, authenticate))
+
+    def api_security(self, con, user_id, path, method):
+        global SECURITY
+        team = self.require_team_role(con, user_id, ("owner",))
+        if path.endswith("/unblock"):
+            if method != "POST":
+                raise ApiError(405, "Method not allowed")
+            try:
+                ip = str(login_security.address(str(self.json_body(1024).get("ip", ""))))
+            except ValueError:
+                raise ApiError(400, "请输入有效 IP")
+            with LOGIN_GUARD.lock_for(ip), con:
+                con.execute("DELETE FROM login_guard WHERE ip=?", (ip,))
+                audit(con, team, user_id, "unblock", "login", ip)
+            self.send_json(200, {"ok": True})
+            return
+        if method == "PUT":
+            try:
+                settings = login_security.Settings(self.json_body(16384))
+                # Do not let a browser save a rule that locks out this connection.
+                self.client_ip = settings.client(self.client_address[0], self.headers)
+                if settings.allowed and self.headers.get_all("X-Forwarded-For") and not any(
+                        login_security.address(self.client_address[0]) in n for n in settings.proxies):
+                    raise ValueError("请先确认直连代理已加入可信代理列表")
+            except ValueError as exc:
+                raise ApiError(400, "未保存，" + str(exc))
+            with access.lock:
+                if PANEL_DOMAIN and not any(ipaddress.ip_address("127.0.0.1") in n for n in settings.proxies):
+                    raise ApiError(400, "内置 HTTPS 需要将 127.0.0.1 设为可信代理")
+                access.write(access.path, settings.env)
+                SECURITY = settings
+                with con:
+                    audit(con, team, user_id, "settings", "security", detail={"ip": self.client_ip})
+        elif method != "GET":
+            raise ApiError(405, "Method not allowed")
+        blocked = con.execute("SELECT ip,blocked_until FROM login_guard WHERE blocked_until>? ORDER BY blocked_until DESC LIMIT 100",
+                              (time.time(),)).fetchall()
+        self.send_json(200, {"settings": SECURITY.values, "client_ip": self.client_ip,
+                             "peer_ip": self.client_address[0], "blocked": [dict(row) for row in blocked]})
 
     def api_networks(self, con: sqlite3.Connection, user_id: str, method: str) -> None:
         team_id = self.require_team_role(con,user_id,ROLES)
@@ -1800,6 +1856,8 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
             new=None
             try:
                 cfg=access.validate(body)
+                if cfg["PANEL_DOMAIN"] and not any(ipaddress.ip_address("127.0.0.1") in n for n in SECURITY.proxies):
+                    raise ValueError("请先在登录安全中将 127.0.0.1 设为可信代理")
                 if cfg["BIND_ADDR"]!=BIND_ADDR:
                     new=http.server.ThreadingHTTPServer(("127.0.0.1",int(body["port"])),Handler)
                 access.apply(cfg)
@@ -2273,6 +2331,7 @@ def cleanup_storage() -> None:
                 policy.prune(con,PACKAGE_DIR,BACKUP_DIR,cfg)
                 RUNTIME.prune()
         with con:
+            con.execute("DELETE FROM login_guard WHERE expires<=?", (time.time(),))
             expire_lifecycle_commands(con)
             con.execute("""UPDATE agent_commands SET status='failed',result_json=?,completed_at=?
                 WHERE status IN ('pending','running') AND julianday(created_at)<julianday('now','-7 days')""",
@@ -2344,6 +2403,7 @@ def main(ready_fd=None, *, notify=None) -> None:
         raise SystemExit("BIND_ADDR must look like 127.0.0.1:8080")
     signal.signal(signal.SIGTERM, lambda *_: STOP.set())
     signal.signal(signal.SIGINT, lambda *_: STOP.set())
+    os.umask(0o077)
     init_db()
     cleanup_storage()
     try:
