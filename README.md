@@ -1,6 +1,6 @@
-# easytier-panel
+# Easytier-Panel
 
-easytier-panel 是一个用于管理 EasyTier 虚拟网络的 Web 面板。支持接入 Linux 和 Windows 节点、分配虚拟 IP、下发配置和查看网络流量。
+Easytier-Panel 是一个用于管理 EasyTier 虚拟网络的 Web 面板。支持接入 Linux 和 Windows 节点、分配虚拟 IP、下发配置和查看网络流量。
 
 面板采用 Linux 原生安装，默认开机自启，使用 SQLite 存储数据，无需 Docker 或独立数据库服务。
 
