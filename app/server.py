@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sys
 import base64
+import struct
+import zlib
 import os
 import subprocess
 import policy
@@ -42,7 +44,29 @@ if os.environ.get("ET_CONFIG"):
         if key in access.KEYS or key=="JWT_SECRET":
             os.environ[key]=value
 
-APP_VERSION = "1.0.6"
+def encode_logo(data):
+    # Accept only fixed-size RGBA pixels. Never serve uploaded file bytes or metadata.
+    size = 256
+    if not isinstance(data, str) or len(data) != 4 * ((size * size * 4 + 2) // 3):
+        raise ValueError("Logo 像素数据长度错误")
+    try:
+        pixels = base64.b64decode(data, validate=True)
+    except ValueError:
+        raise ValueError("Logo 编码无效") from None
+    stride = size * 4
+    if len(pixels) != size * stride or not any(pixels[3::4]):
+        raise ValueError("Logo 必须是有效的非空图像")
+
+    def chunk(tag, body):
+        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body))
+
+    rows = b"".join(bytes(1) + pixels[i:i+stride] for i in range(0, len(pixels), stride))
+    header = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    return (bytes.fromhex("89504e470d0a1a0a") + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+APP_VERSION = "1.0.7"
 NATIVE = os.getenv("ET_NATIVE")=="1"
 STOP = threading.Event()
 ROOT = Path(__file__).resolve().parent
@@ -665,9 +689,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if method == "GET" and path == "/api/setup-status":
                 con = db_connect()
                 try:
-                    self.send_json(200, {"initialized": con.execute("SELECT COUNT(*) FROM users").fetchone()[0] > 0, "version": APP_VERSION, "labels":policy.read(con,"labels")})
+                    self.send_json(200, {"initialized": con.execute("SELECT COUNT(*) FROM users").fetchone()[0] > 0, "version": APP_VERSION, "labels":policy.read(con,"labels"), "logo_version":policy.read(con,"logo_version").get("id","")})
                 finally:
                     con.close()
+                return
+            if method == "GET" and path == "/logo.png":
+                with closing(db_connect()) as con:
+                    logo = policy.read(con, "panel_logo")
+                if not logo:
+                    raise ApiError(404, "未设置自定义 Logo")
+                self.send_bytes(200, base64.b64decode(logo["png"]), "image/png")
                 return
             if method == "GET" and path == "/":
                 index = STATIC / "index.html"
@@ -768,7 +799,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.api_change_password(con, user_id); return
                 if path == "/api/agent-packages":
                     self.api_packages(con, user_id, method); return
-                if path in ("/api/system/security", "/api/system/security/unblock"):
+                if path in ("/api/system/security", "/api/system/security/unblock", "/api/system/security/preview"):
                     self.api_security(con, user_id, path, method); return
                 if path == "/api/system/access":
                     self.api_access(con,user_id,method); return
@@ -911,19 +942,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 audit(con, team, user_id, "unblock", "login", ip)
             self.send_json(200, {"ok": True})
             return
-        if method == "PUT":
+        preview = path.endswith("/preview")
+        if preview and method != "POST":
+            raise ApiError(405, "Method not allowed")
+        if preview or method == "PUT":
             try:
                 settings = login_security.Settings(self.json_body(16384))
-                # Do not let a browser save a rule that locks out this connection.
-                self.client_ip = settings.client(self.client_address[0], self.headers)
-                if settings.allowed and self.headers.get_all("X-Forwarded-For") and not any(
-                        login_security.address(self.client_address[0]) in n for n in settings.proxies):
-                    raise ValueError("请先确认直连代理已加入可信代理列表")
+                source = settings.identify(self.client_address[0], self.headers)
             except ValueError as exc:
-                raise ApiError(400, "未保存，" + str(exc))
+                raise ApiError(400, str(exc))
             with access.lock:
-                if PANEL_DOMAIN and not any(ipaddress.ip_address("127.0.0.1") in n for n in settings.proxies):
-                    raise ApiError(400, "内置 HTTPS 需要将 127.0.0.1 设为可信代理")
+                try:
+                    if PANEL_DOMAIN and not any(ipaddress.ip_address("127.0.0.1") in n for n in settings.proxies):
+                        raise ValueError("内置 HTTPS 需要将 127.0.0.1 设为可信代理")
+                    if settings.allowed and source["has_forwarded"] and not source["trusted_peer"]:
+                        raise ValueError("检测到转发头，请先核实直连地址是否为可信代理")
+                    settings.check(source)
+                except ValueError as exc:
+                    if preview:
+                        self.send_json(200, {**source, "allowed": False, "reason": str(exc)})
+                        return
+                    raise ApiError(400, "未保存，" + str(exc))
+                if preview:
+                    self.send_json(200, {**source, "allowed": True})
+                    return
+                self.client_ip = source["client_ip"]
                 access.write(access.path, settings.env)
                 SECURITY = settings
                 with con:
@@ -932,8 +975,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise ApiError(405, "Method not allowed")
         blocked = con.execute("SELECT ip,blocked_until FROM login_guard WHERE blocked_until>? ORDER BY blocked_until DESC LIMIT 100",
                               (time.time(),)).fetchall()
-        self.send_json(200, {"settings": SECURITY.values, "client_ip": self.client_ip,
-                             "peer_ip": self.client_address[0], "blocked": [dict(row) for row in blocked]})
+        active = SECURITY
+        self.send_json(200, {"settings": active.values, **active.identify(self.client_address[0], self.headers),
+                             "blocked": [dict(row) for row in blocked]})
 
     def api_networks(self, con: sqlite3.Connection, user_id: str, method: str) -> None:
         team_id = self.require_team_role(con,user_id,ROLES)
@@ -1876,7 +1920,12 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
         team = self.require_team_role(con, user_id, ROLES if method == "GET" else ("owner",))
         if method == "PUT":
             try:
-                values = policy.validate(self.json_body(), kind)
+                body = self.json_body(512 * 1024)
+                change_logo = kind == "labels" and "_logo_rgba" in body
+                if change_logo:
+                    raw = body.pop("_logo_rgba")
+                    png = None if raw is None else encode_logo(raw)
+                values = policy.validate(body, kind)
             except ValueError as exc:
                 raise ApiError(400, str(exc))
             with con:
@@ -1885,6 +1934,12 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
                     values = {**policy.settings(con), **values}
                     if values["database_mb"]*policy.MIB < policy.db_used(con)+2*policy.MIB:
                         raise ApiError(409, "数据库上限至少要比已用空间多 2 MiB，请先清理")
+                if change_logo:
+                    if png is None:
+                        con.execute("DELETE FROM schema_meta WHERE key IN ('panel_logo','logo_version')")
+                    else:
+                        policy.write(con, "panel_logo", {"png": base64.b64encode(png).decode("ascii")})
+                        policy.write(con, "logo_version", {"id": hashlib.sha256(png).hexdigest()})
                 policy.write(con, kind, values)
                 audit(con,team,user_id,"settings",kind)
             if kind == "storage":

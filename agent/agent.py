@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0,str(Path(__file__).resolve().with_name("ws.zip")))
-VERSION = "1.0.6"
+VERSION = "1.0.7"
 INSTALL_URL = SERVER_URL = os.environ.get("ET_PANEL_URL", "").rstrip("/")
 PAIRING_CODE = os.environ.get("ET_PANEL_PAIRING_CODE", "")
 STATE_DIR = Path(os.environ.get("ET_AGENT_STATE_DIR", "/opt/easytier-agent/state"))

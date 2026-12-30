@@ -261,3 +261,14 @@ dialog .btn{width:100%}
 #authMessage{color:var(--red);margin:0}
 #securityForm textarea{font-family:monospace;min-height:88px}
 #securityForm .panel + .panel,#securityForm + .panel{margin-top:18px}
+
+.brand img{flex:none;object-fit:contain}
+.logo-editor,.source-pair{display:grid;gap:16px;align-items:center}
+.logo-editor{grid-template-columns:72px minmax(0,1fr) auto}
+.logo-editor img,.source-pair>div{background:var(--soft);border-radius:12px}
+.source-pair{grid-template-columns:repeat(2,minmax(0,1fr))}
+.source-pair>div{padding:14px;overflow-wrap:anywhere}
+.source-pair strong{display:block;margin-top:6px;font:600 16px monospace}
+#securityForm .actions{flex-wrap:wrap;justify-content:flex-start}
+#securityForm .form-grid>div{min-width:0}
+@media(max-width:640px){.logo-editor,.source-pair{grid-template-columns:1fr}.logo-editor .btn{justify-self:start}}

@@ -66,18 +66,43 @@ class Settings:
                                         else str(n) for n in nets)
         self.env = {KEYS[k]: str(v) for k, v in self.values.items()}
 
-    def client(self, peer, headers):
+    def identify(self, peer, headers):
         ip = address(peer)
-        # One proxy hop. Only the directly connected proxy's last entry is trusted.
-        if any(ip in n for n in self.proxies):
-            chain = headers.get_all("X-Forwarded-For", [])
-            if chain:
-                ip = address(chain[-1].rsplit(",", 1)[-1].strip())
-            elif self.allowed:
-                raise ValueError("可信代理缺少客户端 IP")
-        if self.allowed and not any(ip in n for n in self.allowed):
-            raise ValueError("来源 IP 不在管理白名单中")
-        return str(ip)
+        trusted = any(ip in n for n in self.proxies)
+        fields = headers.get_all("X-Forwarded-For", [])
+        hops = 0
+        if trusted:
+            # Multiple fields have the same order as a single comma-joined field.
+            for field in reversed(fields):
+                for part in reversed(field.split(",")):
+                    if hops >= 32:
+                        raise ValueError("代理链过长")
+                    try:
+                        ip = address(part.strip())
+                    except ValueError:
+                        raise ValueError("X-Forwarded-For 中的来源地址无效") from None
+                    hops += 1
+                    if not any(ip in n for n in self.proxies):
+                        break
+                else:
+                    continue
+                break
+        return {"client_ip": str(ip), "peer_ip": str(address(peer)), "hops": hops,
+                "trusted_peer": trusted, "has_forwarded": bool(fields)}
+
+    def check(self, source):
+        if not self.allowed:
+            return
+        if source["trusted_peer"] and not source["hops"]:
+            raise ValueError("可信代理未发送 X-Forwarded-For，若为直连请清空可信代理")
+        ip = address(source["client_ip"])
+        if not any(ip in n for n in self.allowed):
+            raise ValueError(f"当前来源 {ip} 不在管理 IP 白名单中")
+
+    def client(self, peer, headers):
+        source = self.identify(peer, headers)
+        self.check(source)
+        return source["client_ip"]
 
 
 # Self-contained raster font. No external CAPTCHA service, fonts or runtime packages.

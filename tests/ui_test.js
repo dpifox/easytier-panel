@@ -17,6 +17,32 @@ const {state,authView,reload,defaults}=context.ui;
   authView();
   assert.equal(context.document.title,'easytier-panel');
   assert(app.innerHTML.includes('<b>easytier-panel</b>'));
+  const preview={},status={},favicon={},logoForm={isConnected:true};
+  const file={form:logoForm,id:'logoFile',files:[{type:'image/png',size:100}]};
+  const originalQuery=context.document.querySelector;
+  context.document.querySelector=s=>({'#logoPreview':preview,'#logoStatus':status,'#siteIcon':favicon,'#logoFile':file})[s]||originalQuery(s);
+  context.createImageBitmap=async()=>({width:800,height:400,close(){}});
+  context.btoa=btoa;
+  let draw;
+  context.document.createElement=()=>({getContext:()=>({
+    drawImage(img,...args){draw=args},
+    getImageData:()=>({data:new Uint8ClampedArray(256*256*4).fill(255)})
+  }),toDataURL:()=>'data:image/png;base64,preview'});
+  await events.change({target:file});
+  assert.deepEqual(draw,[0,64,256,128]);
+  assert.equal(logoForm.logoPixels.length,349528);
+  assert.match(preview.src,/^data:image/);
+  vm.runInContext("setLogo('test123')",context);
+  authView();
+  assert.equal(favicon.href,'/logo.png?v=test123');
+  assert(app.innerHTML.includes(favicon.href));
+  await events.click({target:{closest:()=>({dataset:{action:'reset-logo'},form:logoForm})}});
+  assert.equal(logoForm.logoPixels,null);
+  assert.equal(preview.src,'/static/logo.svg');
+  vm.runInContext("setLogo(''); dirty=false",context);
+  assert.equal(favicon.href,preview.src);
+  context.document.querySelector=originalQuery;
+  delete context.document.createElement;
   state.token=process.env.TEST_TOKEN;
   state.me={role:'owner',display_name:'Test',email:'demo@example.test'};
   state.labels={brand:'A < B',nodes:'设备管理'};
@@ -121,7 +147,7 @@ const {state,authView,reload,defaults}=context.ui;
       ['networks/'+n+'/instance/'+i,'configBuilder'],['networks/'+n+'/instance/'+i+'/traffic','Peer 连接'],
       ['traffic','节点总量'],['settings','界面名称'],['settings/access','本地监听端口'],['networks/topology','全部网段'],['networks/topology/'+n,'全部网段'],['settings/account','更新密码'],
       ['settings/security','captcha_after'],['settings/communication','communicationForm'],['settings/packages','runtimeForm'],['settings/storage','cleanup_percent'],['settings/users','添加成员'],
-      ['settings/labels','labelsForm']
+      ['settings/labels','labelsForm'],['settings/labels','logoFile'],['settings/security','preview-source']
     ])await check(hash,needle);
     state.labels={brand:'A < B',nodes:'设备管理'};
   }

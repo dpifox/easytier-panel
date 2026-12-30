@@ -1,5 +1,8 @@
 """Exercise the panel through loopback using a private SQLite database and test users."""
 import concurrent.futures
+import base64
+import zlib
+import hashlib
 import os
 import secrets
 import sqlite3
@@ -97,6 +100,35 @@ def run(folder):
         request(route, token=viewer, status=403)
         request(route, settings, viewer, method="PUT", status=403)
         request(route+"/unblock", {"ip":client}, viewer, status=403)
+        check = route + "/preview"
+        request(check, settings, viewer, status=403)
+        ip = "203.0.113.154"
+        candidate = dict(settings, trusted_proxies="127.0.0.1,10.0.0.8", allow_ips=ip)
+        single = request(check, candidate, owner, ip)
+        assert single["client_ip"] == ip and single["peer_ip"] == "127.0.0.1"
+        assert single["hops"] == 1 and single["allowed"]
+        chain = "198.51.100.99, " + ip + ", 10.0.0.8"
+        result = request(check, candidate, owner, chain)
+        assert result["allowed"] and result["client_ip"] == ip and result["hops"] == 2
+        assert not request(check, candidate, owner, ip + ", 198.51.100.1, 10.0.0.8")["allowed"]
+        assert request(route, token=owner)["settings"] == settings
+        request(route, candidate, owner, chain, "PUT")
+        request("/", ip=chain)
+        request("/", ip=ip + ", 198.51.100.1, 10.0.0.8", status=403)
+        request(route, settings, owner, chain, "PUT")
+        labels = "/api/system/labels"
+        raw = bytes([45, 78, 123, 255]) * 256 * 256
+        logo = dict(brand="Panel", _logo_rgba=base64.b64encode(raw).decode())
+        request(labels, logo, viewer, method="PUT", status=403)
+        request(labels, dict(_logo_rgba="<svg/>"), owner, method="PUT", status=400)
+        assert request(labels, logo, owner, method="PUT") == {"brand":"Panel"}
+        png = request("/logo.png")
+        assert png.startswith(bytes.fromhex("89504e470d0a1a0a"))
+        assert zlib.decompress(png[41:-16]) == (bytes(1)+raw[:1024])*256
+        assert request("/api/setup-status")["logo_version"] == hashlib.sha256(png).hexdigest()
+        request(labels, dict(brand="Updated"), owner, method="PUT")
+        request(labels, dict(brand="x"*41, _logo_rgba=None), owner, method="PUT", status=400)
+        assert request("/logo.png") == png
         for changes in [dict(captcha_after=True), dict(ban_after=3), dict(ban_minutes=0),
                         dict(window_minutes=1.1), dict(trusted_proxies="0.0.0.0/0"), dict(allow_ips="bad"),
                         dict(allow_ips="192.0.2.9"), dict(allow_ips="192.0.2.0/24", trusted_proxies="")]:
@@ -119,6 +151,12 @@ def run(folder):
         proc.wait(timeout=10)
         proc = start()
         assert request(route, token=owner)["settings"] == updates
+        assert request("/logo.png") == png
+        request("/logo.png", ip="198.51.100.4", status=403)
+        request(labels, dict(brand="Updated", _logo_rgba=None), owner, method="PUT")
+        assert not request("/api/setup-status")["logo_version"]
+        request("/logo.png", status=404)
+        assert b"<svg" in request("/static/logo.svg")
         assert request(login, good, status=401)["captcha"]
         assert request(login, bad, status=429)["retry_after"] == 60
         assert request(login, good, status=429)["retry_after"] <= 60

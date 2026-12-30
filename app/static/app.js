@@ -53,7 +53,7 @@ function renderPackages() {
   const upload = canUpload ? `<details class="package-upload">
     <summary>上传自定义 Agent 包</summary>
     <form id="packageForm" class="form-grid">
-      <div class="field"><label for="packageVersion">包版本（与 manifest.json 一致）</label><input id="packageVersion" name="version" value="1.0.6" required></div>
+      <div class="field"><label for="packageVersion">包版本（与 manifest.json 一致）</label><input id="packageVersion" name="version" value="1.0.7" required></div>
       <div class="field"><label for="packageArch">目标架构</label><select id="packageArch" name="target">
         ${Object.entries(architectureNames).map(([target, label]) => `<option value="${target}">${label}</option>`).join('')}
       </select></div>
@@ -238,6 +238,33 @@ function topologyPage(){
  (shown.map(t=>'<section class="panel">'+panelHead(t.name,t.cidr||t.network_name,link('networks/'+t.id,'查看网络'))+
  (t.instances.length?topologySvg(t)+t.instances.map(i=>'<div class="item"><b>'+esc(i.instance_name)+'</b> · '+esc(i.virtual_ipv4)+'<p>'+i.peers.map(p=>esc(p.hostname||p.peer_id)+' · '+esc(p.mode)).join('　')+'</p></div>').join(''):empty('等待绑定节点'))+'</section>').join('')||empty('请先添加主网络'));
 }
+function sourceText(r){
+ if(r.hops)return '已通过 X-Forwarded-For 识别来源，核对了 '+r.hops+' 层可信代理。';
+ if(r.trusted_peer)return '直连地址属于可信代理，但未收到 X-Forwarded-For。若为直连，请清空可信代理。';
+ return r.has_forwarded?'直连地址不在可信代理列表，已忽略转发头。':'当前为直接连接。';
+}
+async function previewSource(form,add){
+ const v=Object.fromEntries(new FormData(form)),out=$('#sourceResult');
+ const revision=form.revision;
+ for(const k of ['captcha_after','ban_after','window_minutes','ban_minutes'])v[k]=Number(v[k]);
+ out.textContent='正在检测…';
+ let r;
+ try{r=await send('system/security/preview',v)}
+ catch(e){if(form.revision===revision)out.textContent=e.message;return}
+ if(form.revision!==revision||!form.isConnected)return;
+ if(add){
+   if((r.trusted_peer&&!r.hops)||(!r.trusted_peer&&r.has_forwarded)){
+     out.textContent=sourceText(r)+' 请先核实代理配置。';return;
+   }
+   const box=form.elements.allow_ips;
+   if(!box.value.split(/[\s,，]+/).includes(r.client_ip)){
+     box.value=[box.value.trim(),r.client_ip].filter(Boolean).join('\n');
+     dirty=true;
+   }
+   return previewSource(form,false);
+ }
+ out.textContent='待保存规则 · 来源 '+r.client_ip+' · '+(r.allowed?'可保存，当前请求会放行。':'无法保存。'+r.reason+'。')+sourceText(r);
+}
 function securityPage(){
  const {settings:c,client_ip,peer_ip,blocked}=state.security;
  const limit=(k,t,min,max)=>field(k,t,c[k],`type="number" min="${min}" max="${max}" step="1" required`);
@@ -247,10 +274,14 @@ function securityPage(){
  '<div class="form-grid">'+limit('captcha_after','失败几次后要求验证码',1,49)+limit('ban_after','累计失败几次立即封禁',2,50)+
  limit('window_minutes','统计最近多少分钟',1,1440)+limit('ban_minutes','封禁时长（分钟）',1,10080)+'</div>'+
  '<p>验证码为 5 位数字，2 分钟内有效。提交后失效，缺填或输错也计一次失败。封禁只限制新登录。</p></section>'+
- '<section class="panel">'+panelHead('管理入口来源限制',`当前客户端 IP 为 ${client_ip}，直连地址为 ${peer_ip}。`)+
- '<div class="form-grid">'+ips('trusted_proxies','可信反向代理','留空则忽略转发头')+ips('allow_ips','管理 IP 白名单','留空则不限制管理来源')+'</div>'+
- '<p>每行填写一个 IPv4、IPv6 地址或 CIDR 网段。仅信任直接连接面板的代理，请让代理覆盖 X-Forwarded-For。面板只取最右侧地址。无代理直连时请清空可信代理。</p>'+
- '<p>白名单覆盖管理页面及管理 API。启用前请核对客户端 IP，确保白名单包含自己的办公或 VPN 出口。节点通信、安装脚本和健康检查不受影响。</p>'+
+ '<section class="panel">'+panelHead('管理入口来源限制',c.allow_ips?'管理 IP 白名单已启用':'白名单为空，当前未限制管理来源')+
+ `<div class="source-pair"><div>白名单核对的客户端 IP<strong>${esc(client_ip)}</strong></div><div>直接连接面板的地址<strong>${esc(peer_ip)}</strong></div></div>
+ <p>${sourceText(state.security)}</p>
+ <div class="form-grid"><div>${ips('trusted_proxies','可信反向代理','留空则忽略转发头')}<p>仅填你控制的代理地址。直连时留空。入口代理须覆盖 X-Forwarded-For，后续代理追加上一跳地址。</p></div>
+ <div>${ips('allow_ips','管理 IP 白名单','留空则不限制管理来源')}<p>填写允许访问的客户端或 VPN 出口。留空允许所有来源，加入第一个地址后即开启限制。</p></div></div>
+ <p>每行一个 IPv4、IPv6 或 CIDR 网段。白名单保护管理页面和管理 API，节点通信、安装脚本与健康检查不受影响。</p>
+ <div class="actions">${btn('add-client','加入当前客户端 IP')}${btn('preview-source','检测待保存规则')}</div>
+ <p id="sourceResult" role="status">检测仅模拟本次请求，不会保存设置。</p>`+
  formEnd('保存登录安全设置')+'</section></form>'+
  '<section class="panel">'+panelHead('临时封禁','最多显示 100 条，按解封时间排序。',btn('refresh','刷新'))+
  table(['来源 IP','自动解封时间','操作'],blocked.map(r=>[esc(r.ip),date(r.blocked_until*1000),btn('unblock','解封',r.ip,'secondary small')]),'当前没有封禁的 IP')+'</section>';
@@ -524,7 +555,43 @@ const table=(headers,rows,none='暂无记录')=>rows.length?`<div class="table-w
 const tabs=(base,list,active)=>`<div class="tabs">${list.map(([key,t])=>link(base+(key?'/'+key:''),t,key===active?'active':'')).join('')}</div>`;
 const crumb=(...items)=>link(items.at(-2)?.[0]||'home','← 返回','text back')+`<div class="crumb">${items.map(([url,t])=>link(url,t)).join(icon('arrow'))}</div>`;
 const formEnd=(title='保存')=>`<div class="form-actions span2"><button class="btn">${esc(title)}</button></div>`;
-const logo=()=>`<a class="brand" href="#home"><svg viewBox="0 0 32 32" width="33" height="33" aria-hidden="true"><rect width="32" height="32" rx="10" fill="var(--blue)"/><path d="m7 13 9-5 9 5-9 5-9-5Zm0 6 9 5 9-5" stroke="white" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" fill="none"/></svg><b>${L('brand')}</b></a>`;
+const defaultLogo='/static/logo.svg';
+const logoURL=()=>state.logoVersion?'/logo.png?v='+encodeURIComponent(state.logoVersion):defaultLogo;
+function setLogo(version){
+ state.logoVersion=version||'';
+ const link=$('#siteIcon');
+ if(link)link.href=logoURL();
+}
+async function chooseLogo(input){
+ const form=input.form,file=input.files[0],preview=$('#logoPreview');
+ if(!file)return;
+ const task=Symbol();
+ form.logoTask=task;
+ form.loading=true;
+ try{
+   if(!['image/png','image/jpeg','image/webp'].includes(file.type)||file.size>5*1024*1024)
+     throw Error('请选择不超过 5 MiB 的 PNG、JPEG 或 WebP 图片');
+   const image=await createImageBitmap(file).catch(()=>{throw Error('无法读取图片，请检查文件内容')});
+   try{
+     if(form.logoTask!==task||!form.isConnected)return;
+     const canvas=document.createElement('canvas');
+     canvas.width=canvas.height=256;
+     const ctx=canvas.getContext('2d'),scale=256/Math.max(image.width,image.height);
+     const w=image.width*scale,h=image.height*scale;
+     ctx.imageSmoothingQuality='high';
+     ctx.drawImage(image,(256-w)/2,(256-h)/2,w,h);
+     const bytes=ctx.getImageData(0,0,256,256).data;
+     let raw='';
+     for(let i=0;i<bytes.length;i+=8192)raw+=String.fromCharCode(...bytes.subarray(i,i+8192));
+     form.logoPixels=btoa(raw);
+     preview.src=canvas.toDataURL('image/png');
+     $('#logoStatus').textContent='已预览，保存后生效';
+   }finally{image.close()}
+ }catch(err){
+   if(form.logoTask===task){input.value='';toast(err.message,true)}
+ }finally{if(form.logoTask===task)form.loading=false}
+}
+const logo=()=>`<a class="brand" href="#home"><img src="${logoURL()}" width="33" height="33" alt=""><b>${L('brand')}</b></a>`;
 function tool(a,k,tip){return `<button type="button" class="tool" data-action="${a}" title="${tip}" aria-label="${tip}">${icon(k)}</button>`}
 const dark=()=>document.documentElement.dataset.theme==='dark';
 const themeButton=()=>tool('theme',dark()?'sun':'moon',dark()?'切换浅色主题':'切换深色主题');
@@ -863,16 +930,21 @@ function retireDialog(id,remove){
    remove?'确认删除':'确认远程卸载',id);
 }
 function settingsPage(tab){
- const opts=[...(admin()?[['communication','nodes','连接方式、指令轮询、心跳和流量上报']]:[]),['access','settings','域名、反向代理、端口、登录有效期与备份时间'],['security','settings','图形验证码、临时封禁与管理 IP 白名单'],['account','users','个人资料与登录密码'],['users','users','团队成员与访问权限'],['packages','packages','Agent、Core、CLI 与更新通道'],['storage','storage','容量、备份与保留策略'],['labels','labels','品牌、导航、模块与按钮文字']];
+ const opts=[...(admin()?[['communication','nodes','连接方式、指令轮询、心跳和流量上报']]:[]),['access','settings','域名、反向代理、端口、登录有效期与备份时间'],['security','settings','图形验证码、临时封禁与管理 IP 白名单'],['account','users','个人资料与登录密码'],['users','users','团队成员与访问权限'],['packages','packages','Agent、Core、CLI 与更新通道'],['storage','storage','容量、备份与保留策略'],['labels','labels','Logo、品牌、导航与按钮文字']];
  if(!tab)return head(label('settings'),panelVersion())+`<section class="panel menu">${opts.filter(([k])=>!['access','labels','security'].includes(k)||owner()).map(([k,g,d])=>`<a href="#settings/${k}"><i>${icon(g)}</i><div><h2>${L(k)}</h2><small>${d}</small></div>${icon('arrow')}</a>`).join('')}</section>`;
  let body='';
  if(tab==='communication'&&admin())body=communicationPage();
  else if(tab==='access'&&owner())body=accessPage();
  else if(tab==='security'&&owner())body=securityPage();
  else if(tab==='labels'&&owner()){
-   body=`<section class="panel"><form id="labelsForm">${panelHead('自定义显示文字','留空使用默认名称。修改对所有成员生效。',btn('reset-labels','恢复默认'))}
+   body=`<form id="labelsForm"><section class="panel">
+    ${panelHead('界面 Logo','用于左上角、登录页和浏览器标签页。支持 PNG、JPEG、WebP，最大 5 MiB。图片将等比缩放至 256 × 256。')}
+    <div class="logo-editor"><img id="logoPreview" width="72" height="72" src="${logoURL()}" alt="Logo 预览">
+    <label class="field">上传 Logo<input type="file" id="logoFile" accept="image/png,image/jpeg,image/webp"></label>
+    ${btn('reset-logo','恢复默认 Logo')}</div>
+    <p id="logoStatus" role="status">预览后请在页面下方保存。</p></section><section class="panel">${panelHead('自定义显示文字','留空使用默认名称。修改对所有成员生效。',btn('reset-labels','恢复默认'))}
     ${[['品牌与导航',0,7],['设置与详情',7,20],['指标和操作',20,Object.keys(defaults).length]].map(([t,a,b],j)=>`<details ${j?'':'open'}><summary>${t}</summary><div class="form-grid">${Object.entries(defaults).slice(a,b).map(([k,v])=>field(k,v,state.labels[k]||'',`placeholder="${v}" maxlength="40"`)).join('')}</div></details>`).join('')}
-    ${formEnd('保存名称')}</form></section>`;
+    ${formEnd('保存名称和 Logo')}</section></form>`;
  }else if(tab==='storage')body=storagePage();
  else if(tab==='packages')body=renderRuntimeSettings()+renderPackages();
  else if(tab==='account')body=`<section class="panel">${panelHead(state.me.display_name,state.me.email+' · '+state.me.role,btn('logout','退出登录','','secondary','logout'))}
@@ -1052,6 +1124,10 @@ document.addEventListener('input',e=>{
    filterCards();
  }else if(e.target.closest('main')){
    dirty=true;
+   if(e.target.form?.id==='securityForm'){
+     const f=e.target.form;f.revision=(f.revision||0)+1;
+     $('#sourceResult').textContent='规则已修改，请重新检测。';
+   }
    const editor=$('#configText');
    if(editor)editor.revision=(editor.revision||0)+1;
    if(e.target.closest('#configBuilder'))$('#configBuilder').dataset.modified='1';
@@ -1059,6 +1135,7 @@ document.addEventListener('input',e=>{
  }
 });
 document.addEventListener('change',e=>{
+ if(e.target.id==='logoFile')return chooseLogo(e.target);
  if(e.target.closest('.entry')&&e.target.tagName==='SELECT'){
     const row=e.target.closest('.entry'),custom=e.target.value==='raw';
     $('.port',row).hidden=custom;$('.addr',row).placeholder=custom?'完整 URI':'IP 或域名';
@@ -1075,6 +1152,7 @@ document.addEventListener('click',async e=>{
  const {action:a,id}=b.dataset;
  b.disabled=true;
  try{
+   if(a==='add-client'||a==='preview-source')return await previewSource(b.form,a==='add-client');
    if(a==='add-entry'||a==='remove-entry'){
      const group=b.closest('.repeat'),name=$('textarea',group).name;
      if(a==='add-entry'){
@@ -1173,7 +1251,12 @@ document.addEventListener('click',async e=>{
    if(a==='user')return modalForm('添加成员','userForm',field('display_name','名称','','required')+field('username','用户名或邮箱','','type="text" required')+
      field('password','初始密码（至少 12 位）','','type="password" minlength="12" required')+
      select('role','角色',[['viewer','只读'],['operator','操作员'],...(owner()?[['admin','管理员']]:[])]));
-   if(a==='reset-labels'){$$('#labelsForm input').forEach(el=>el.value='');dirty=true;toast('保存后恢复默认名称');return}
+   if(a==='reset-logo'){
+     const form=b.form;form.logoTask=null;form.loading=false;form.logoPixels=null;
+     $('#logoFile').value='';$('#logoPreview').src=defaultLogo;dirty=true;
+     $('#logoStatus').textContent='保存后恢复默认 Logo';return;
+   }
+   if(a==='reset-labels'){$$('#labelsForm input[name]').forEach(el=>el.value='');dirty=true;toast('保存后恢复默认名称');return}
    if(a==='apply-p2p'){
      if(!$('#configText').dataset.instance)throw Error('请等待配置加载完成');
      let text=$('#configText').value;
@@ -1287,7 +1370,10 @@ document.addEventListener('submit',async e=>{
      }
      case 'runtimeForm':await send('system/easytier',{channel:v.channel,enabled:fd.has('enabled')},'PUT');break;
      case 'packageForm':await send('agent-packages',fd);break;
-     case 'labelsForm':state.labels=await send('system/labels',v,'PUT');break;
+     case 'labelsForm':
+       if(f.logoPixels!==undefined)v._logo_rgba=f.logoPixels;
+       state.labels=await send('system/labels',v,'PUT');
+       setLogo((await api('/api/setup-status')).logo_version);break;
      case 'profileForm':await send('me/profile',v,'PUT');state.me=await api('/api/me');break;
      case 'passwordForm':await send('me/password',v);logout();toast('密码已修改，请重新登录');return;
      case 'userForm':await send('users',v);break;
@@ -1312,7 +1398,7 @@ document.addEventListener('submit',async e=>{
 });
 (async()=>{
  try{
-   const setup=await api('/api/setup-status');state.panelVersion=setup.version||'';state.labels=setup.labels||{};state.setup=!setup.initialized;
+   const setup=await api('/api/setup-status');state.panelVersion=setup.version||'';state.labels=setup.labels||{};state.setup=!setup.initialized;setLogo(setup.logo_version);
    if(!state.token||state.setup)return authView();
    state.me=await api('/api/me');await reload();
  }catch(error){
