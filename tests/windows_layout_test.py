@@ -44,6 +44,11 @@ with tempfile.TemporaryDirectory() as tmp:
     old=Path.cwd()
     with patch.object(sys,'executable',str(w.ROOT.parent/'Python 311'/'python.exe')),patch.object(w,'ps',ps),patch.object(w.subprocess,'run',side_effect=acl),patch.object(w.time,'sleep',wait),patch.dict(w.ASSETS,{platform.machine().upper():('x86_64',sha)}),patch.dict(os.environ,ETCC_WINDOWS_ZIP=str(cache)):
         w.install(data)
+        assert w.task_name()=='easytier-panel-Agent'
+        record=json.loads(w.MARK.read_bytes())
+        del record['task']
+        w.MARK.write_text(json.dumps(record))
+        assert w.task_name()=='ETCC-EasyTier-Agent'
         (w.ROOT/'config/a.toml').write_text('test')
         (w.STATE/'agent.token').write_text('test')
         try:w.install(dict(data,id='other'))

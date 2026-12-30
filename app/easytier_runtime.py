@@ -50,7 +50,7 @@ class GitHubRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def github_open(url: str, accept: str):
-    request = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "EasyTier-Control-Center"})
+    request = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "easytier-panel"})
     return urllib.request.build_opener(GitHubRedirect()).open(request, timeout=30)
 
 

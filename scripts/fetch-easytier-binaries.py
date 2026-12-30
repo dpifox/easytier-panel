@@ -33,7 +33,7 @@ def main():
     asset = assets_for(release).get(args.target)
     if not asset:
         parser.error(f"{tag} does not include a supported archive for {args.target}")
-    version = (ROOT / "VERSION").read_text().splitlines()[0].split()[3].removeprefix("v")
+    version = (ROOT / "VERSION").read_text().splitlines()[0].split()[-1].removeprefix("v")
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dist) as temporary:

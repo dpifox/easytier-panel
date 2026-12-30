@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""EasyTier Control Center node Agent. Python 3.11+, bundled WebSocket transport."""
+"""easytier-panel node Agent. Python 3.11+, bundled WebSocket transport."""
 from __future__ import annotations
 
 import base64
@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0,str(Path(__file__).resolve().with_name("ws.zip")))
-VERSION = "1.0.4"
+VERSION = "1.0.6"
 INSTALL_URL = SERVER_URL = os.environ.get("ET_PANEL_URL", "").rstrip("/")
 PAIRING_CODE = os.environ.get("ET_PANEL_PAIRING_CODE", "")
 STATE_DIR = Path(os.environ.get("ET_AGENT_STATE_DIR", "/opt/easytier-agent/state"))
@@ -89,7 +89,7 @@ def pair_or_load_token() -> str:
         raise
     token = str(result.get("agent_token", ""))
     if len(token) < 32:
-        raise RuntimeError("Control Center returned an invalid Agent token")
+        raise RuntimeError("easytier-panel returned an invalid Agent token")
     temporary = TOKEN_FILE.with_suffix(".new")
     temporary.write_text(token + "\n")
     temporary.chmod(0o600)
@@ -463,7 +463,7 @@ def _set_ip_forward(value: str) -> None:
 
 def apply_linux_interconnect(payload: dict, link_id: str, state_file: Path | None = None,
                              previous_state: dict | None = None) -> dict:
-    """Apply only ETCC-owned routes and a dedicated nftables table; never flush host firewall rules."""
+    """Apply only easytier-panel-owned routes and a dedicated nftables table; never flush host firewall rules."""
     ip = system_binary("ip")
     system_binary("nft")
     system_binary("sysctl")
@@ -494,7 +494,7 @@ def apply_linux_interconnect(payload: dict, link_id: str, state_file: Path | Non
     for existing_state in _active_link_states(exclude=state_file):
         existing_ifaces = set(existing_state.get("side_a_ifaces",[]) + existing_state.get("side_b_ifaces",[]))
         if new_ifaces & existing_ifaces:
-            raise RuntimeError("Linux interface is already used by another active ETCC interconnect; v0.8 requires disjoint gateway/LAN interfaces")
+            raise RuntimeError("Linux interface is already used by another active easytier-panel interconnect; v0.8 requires disjoint gateway/LAN interfaces")
     state_dir = network_links_dir()
     baseline_file = state_dir / "ip_forward.baseline"
     state_file_preexisting = bool(state_file and state_file.exists())
@@ -1355,7 +1355,7 @@ def apply_network_link(proc: subprocess.Popen | None, payload: dict) -> tuple[su
     original_a = path_a.read_bytes(); original_b = path_b.read_bytes()
     actual_hash_a = hashlib.sha256(original_a).hexdigest(); actual_hash_b = hashlib.sha256(original_b).hexdigest()
     if actual_hash_a != str(payload.get("expected_original_a_sha256") or "") or actual_hash_b != str(payload.get("expected_original_b_sha256") or ""):
-        raise NetworkLinkError("Gateway config changed after the control-center snapshot; refresh configs before applying",rolled_back=True)
+        raise NetworkLinkError("Gateway config changed after the easytier-panel snapshot; refresh configs before applying",rolled_back=True)
     network_state = None
     changed = False
     temp_a = CONFIG_DIR / f".{id_a}.link.tmp"; temp_b = CONFIG_DIR / f".{id_b}.link.tmp"

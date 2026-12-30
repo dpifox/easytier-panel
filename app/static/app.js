@@ -53,7 +53,7 @@ function renderPackages() {
   const upload = canUpload ? `<details class="package-upload">
     <summary>上传自定义 Agent 包</summary>
     <form id="packageForm" class="form-grid">
-      <div class="field"><label for="packageVersion">包版本（与 manifest.json 一致）</label><input id="packageVersion" name="version" value="1.0.4" required></div>
+      <div class="field"><label for="packageVersion">包版本（与 manifest.json 一致）</label><input id="packageVersion" name="version" value="1.0.6" required></div>
       <div class="field"><label for="packageArch">目标架构</label><select id="packageArch" name="target">
         ${Object.entries(architectureNames).map(([target, label]) => `<option value="${target}">${label}</option>`).join('')}
       </select></div>
@@ -479,7 +479,7 @@ function setTomlFlag(text,key,value){
 }
 
 const defaults = {
-  brand:'EasyTier',welcome:'欢迎回来',home:'概览',nodes:'节点管理',networks:'主网络',traffic:'流量统计',
+  brand:'easytier-panel',welcome:'欢迎回来',home:'概览',nodes:'节点管理',networks:'主网络',traffic:'流量统计',
   settings:'系统设置',communication:'节点通信设置',access:'访问与域名',security:'登录安全',users:'团队成员',packages:'安装包与更新',storage:'存储与清理',labels:'界面名称',account:'个人账户',
   bind:'绑定节点',config:'节点配置',lans:'内网网段',links:'网络互通',quota:'流量配额',activity:'命令记录',
   topology:'网络拓扑',overview:'网络概况',online:'在线节点',incoming:'累计接收',outgoing:'累计发送',

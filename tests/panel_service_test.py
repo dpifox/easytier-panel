@@ -160,6 +160,7 @@ class TestChannel:
     def name():return json.loads(marker.read_text())["service"]
     (units/"fail-restart").touch()
     run(install,"--dir",folder,"--manual",port,ok=False)
+    assert name().startswith("easytier-panel-")
     unit=units/name()
     link=wants/name()
     assert not unit.exists() and not link.is_symlink() and database.is_file()
@@ -176,6 +177,16 @@ class TestChannel:
     # Simulate multi-user.target starting the enabled service without any installer.
     subprocess.run([tools/"systemctl","restart",link.name],env=env,check=True,timeout=20)
     assert autostart()
+    # Simulate the original unit name of an installation upgraded in place.
+    run(folder/"stop.sh")
+    meta=json.loads(marker.read_text())
+    legacy=unit.name.replace("easytier-panel-", "etcc-panel-")
+    meta["service"]=legacy
+    marker.write_text(json.dumps(meta))
+    link.unlink()
+    unit=unit.rename(units/legacy)
+    link=wants/legacy
+    link.symlink_to(unit)
     run(upgrade,"--dir",folder)
     assert name()==unit.name and autostart()
     run(uninstall,answer="cancel",ok=False)

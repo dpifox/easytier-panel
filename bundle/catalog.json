@@ -3,29 +3,29 @@
     {
       "target": "x86_64-unknown-linux-gnu",
       "tag": "v2.6.4",
-      "version": "1.0.4-et-v2.6.4",
+      "version": "1.0.6-et-v2.6.4",
       "asset_sha": "61b659eaedba658fa66fe47d17e1426cdd77e5d02fa15fed447bb4357c09dfd6",
-      "sha256": "6c0b13b44bb49f938dd1867de51b3fd3110555b8a56fcd3abcc7e3ccdb650afe",
-      "size_bytes": 10771882,
-      "file_name": "easytier-agent-1.0.4-et-v2.6.4-x86_64-unknown-linux-gnu.tar.gz"
+      "sha256": "2085ac8de40c913d2b5d63519d6072e8244553feeefe9fc0e2359136046cd76b",
+      "size_bytes": 10771860,
+      "file_name": "easytier-agent-1.0.6-et-v2.6.4-x86_64-unknown-linux-gnu.tar.gz"
     },
     {
       "target": "aarch64-unknown-linux-gnu",
       "tag": "v2.6.4",
-      "version": "1.0.4-et-v2.6.4",
+      "version": "1.0.6-et-v2.6.4",
       "asset_sha": "f533ec25a7ea714e09f645615012200278058525795cc3bb690ff011aec1a70f",
-      "sha256": "49b95ee78d2964dbfca46048137538ef81f1517a7c253509122008500ea4f141",
-      "size_bytes": 8451854,
-      "file_name": "easytier-agent-1.0.4-et-v2.6.4-aarch64-unknown-linux-gnu.tar.gz"
+      "sha256": "2af876d37547aa23810614276bbab79434525cfb5bb3b9cfd5a2a44dec7a90c7",
+      "size_bytes": 8451838,
+      "file_name": "easytier-agent-1.0.6-et-v2.6.4-aarch64-unknown-linux-gnu.tar.gz"
     },
     {
       "target": "armv7-unknown-linux-gnueabihf",
       "tag": "v2.6.4",
-      "version": "1.0.4-et-v2.6.4",
+      "version": "1.0.6-et-v2.6.4",
       "asset_sha": "af0186ce95ffbe90b0e9dc8df0e9a01563f59e94ea52212651950c34dc35ac37",
-      "sha256": "7cd471ca02ed26e51c892aa4127f3344d0af2c30f56c70617d9f90f6d75ea013",
-      "size_bytes": 8636559,
-      "file_name": "easytier-agent-1.0.4-et-v2.6.4-armv7-unknown-linux-gnueabihf.tar.gz"
+      "sha256": "c0177f78b22e008e9dc232924db1effc99e3960308f4d7833cf6b7aca14aba8b",
+      "size_bytes": 8636544,
+      "file_name": "easytier-agent-1.0.6-et-v2.6.4-armv7-unknown-linux-gnueabihf.tar.gz"
     }
   ]
 }

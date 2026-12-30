@@ -86,6 +86,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert variables['ET_AGENT_CONFIG_DIR']==str(root/'config')
         assert (root/'uninstall.sh').read_text()==agent_uninstaller()
         trigger,helper,enabled=node.removal_units()
+        assert trigger.name=="easytier-panel-agent-remove.path"
         assert variables['ET_REMOTE_REMOVE']=='1' and variables['ET_AGENT_POLL_INTERVAL']=='15'
         assert str(root/'state/retire.request') in trigger.read_text()
         assert ('systemctl','enable','--now',trigger.name) in commands
@@ -94,6 +95,10 @@ with tempfile.TemporaryDirectory() as tmp:
         src=command[command.index('-c')+1]
         compile(src,'remove-command','exec')
         assert hashlib.sha256((root/'remove.py').read_bytes()).hexdigest() in src
+        # Reinstall an existing node without renaming its removal units.
+        trigger=trigger.rename(trigger.with_name('etcc-agent-remove.path'))
+        helper=helper.rename(helper.with_name('etcc-agent-remove.service'))
+        assert node.removal_units()[:2]==(trigger,helper)
         (root/'state/agent.token').write_text('token')
         (root/'config/a.toml').write_text('keep')
         node.install(root,marker,node.managed_unit(),False,stage)

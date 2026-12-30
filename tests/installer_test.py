@@ -10,6 +10,8 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import sys
+from unittest.mock import patch
 from smoke_test import ROOT, call, free_port
 
 PASSWORD = "test-only-secret-2026"
@@ -30,6 +32,33 @@ def offline(url):
         return True
     return False
 
+
+# Stop before mkdir so the test never writes to the real /opt.
+sys.path.insert(0, str(ROOT/"scripts"))
+import panel
+
+class PathSelected(Exception):
+    pass
+
+def check_path(answer, expected, *args):
+    with patch.object(sys, "argv", ["panel.py","install",*args]), patch("sys.stdin.isatty",return_value=True), \
+         patch("builtins.input",return_value=answer) as ask, \
+         patch.object(Path,"mkdir",autospec=True,side_effect=PathSelected) as mkdir:
+        old_mask = os.umask(0o077)
+        try:
+            panel.main()
+        except PathSelected:
+            assert mkdir.call_args.args[0] == Path(expected).resolve()
+        finally:
+            os.umask(old_mask)
+        if args:
+            ask.assert_not_called()
+        else:
+            ask.assert_called_once_with("面板安装目录 [/opt/easytier-panel]：")
+
+check_path("", "/opt/easytier-panel")
+check_path("/srv/我的 面板", "/srv/我的 面板")
+check_path("", "/srv/etcc", "--dir", "/srv/etcc")
 
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp).resolve()
@@ -66,12 +95,12 @@ with tempfile.TemporaryDirectory() as tmp:
 
     run(ROOT/"uninstall.sh","--yes",ok=False)
     run(ROOT/"install.sh","--dir",work,ok=False)
-    run(ROOT/"install.sh",answer="short",ok=False)
-    run(ROOT/"install.sh","--manual","0",ok=False)
+    run(ROOT/"install.sh","--dir",folder,answer="short",ok=False)
+    run(ROOT/"install.sh","--dir",folder,"--manual","0",ok=False)
     assert not any(folder.iterdir())
     port=free_port()
     url=f"http://127.0.0.1:{port}"
-    output=run(ROOT/"install.sh","--manual",str(port),url)
+    output=run(ROOT/"install.sh","--dir",folder,"--manual",str(port),url)
     unchanged()
     assert str(folder) in output and PASSWORD not in output
     assert (folder/"data/data.db").is_file() and (folder/"data/packages/agent").is_dir()

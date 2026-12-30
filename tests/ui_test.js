@@ -14,6 +14,9 @@ vm.runInContext(source.slice(0,source.lastIndexOf('(async()=>{'))+
   '\nthis.ui={reload,state,authView,showChallenge,quotaModal,defaults,nodeList,nodeDetail}',context);
 const {state,authView,reload,defaults}=context.ui;
 (async()=>{
+  authView();
+  assert.equal(context.document.title,'easytier-panel');
+  assert(app.innerHTML.includes('<b>easytier-panel</b>'));
   state.token=process.env.TEST_TOKEN;
   state.me={role:'owner',display_name:'Test',email:'demo@example.test'};
   state.labels={brand:'A < B',nodes:'设备管理'};
@@ -50,7 +53,7 @@ const {state,authView,reload,defaults}=context.ui;
   }
   await check('home','流量排行');
   const version=(await (await fetch(process.env.TEST_BASE+'/health')).json()).version;
-  assert.equal(version,fs.readFileSync(__dirname+'/../VERSION','utf8').split(/\s+/)[3].slice(1));
+  assert.equal(version,fs.readFileSync(__dirname+'/../VERSION','utf8').split('\n')[0].trim().split(/\s+/).at(-1).slice(1));
   assert(app.innerHTML.includes('主控版本 v'+version));
   state.panelVersion='0.0.1';
   await check('settings','主控版本 v'+version);

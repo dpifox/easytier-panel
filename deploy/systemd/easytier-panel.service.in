@@ -1,6 +1,6 @@
 # ETCC managed panel @OWNER@
 [Unit]
-Description=EasyTier Control Center (@INSTANCE@)
+Description=easytier-panel (@INSTANCE@)
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=@DIR@/.etcc

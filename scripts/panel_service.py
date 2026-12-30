@@ -18,7 +18,7 @@ def require(condition, error):
 
 class PanelService:
     def __init__(self, folder, name):
-        require(isinstance(name,str) and re.fullmatch(r"etcc-panel-[a-f0-9]{24}\.service",name),
+        require(isinstance(name,str) and re.fullmatch(r"(?:easytier|etcc)-panel-[a-f0-9]{24}\.service",name),
                 "面板服务标记无效")
         self.folder = folder
         self.name = name

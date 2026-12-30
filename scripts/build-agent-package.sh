@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET="${1:-x86_64-unknown-linux-gnu}"
-VERSION="${2:-$(awk 'NR == 1 {print substr($4, 2)}' "$ROOT/VERSION")}"
+VERSION="${2:-$(awk 'NR == 1 {print substr($NF, 2)}' "$ROOT/VERSION")}"
 case "$TARGET" in
   x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|armv7-unknown-linux-gnueabihf) ;;
   *) echo "Unsupported target: $TARGET" >&2; exit 2 ;;
@@ -88,7 +88,7 @@ with open(path, "w", encoding="utf-8") as f:
     json.dump(value, f, ensure_ascii=False, separators=(",", ":"))
 PYMANIFEST
 cat > "$PKG/README.txt" <<EOF
-EasyTier Control Center Agent package
+easytier-panel Agent package
 Version: $VERSION
 Target: $TARGET
 Python runtime: Python 3.11+ on the target host

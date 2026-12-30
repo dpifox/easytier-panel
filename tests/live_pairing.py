@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory() as temp:
     d=Path(temp)
     url="http://127.0.0.1:"+str(free_port())
     panel=d/"easytier-panel"
-    subprocess.run(["bash",ROOT/"install.sh","--no-autostart","--manual",url.rsplit(":",1)[1],url],
+    subprocess.run(["bash",ROOT/"install.sh","--dir",panel,"--no-autostart","--manual",url.rsplit(":",1)[1],url],
                    cwd=d,input="local-only-test-password\n",text=True,check=True)
     agent=None
     try:

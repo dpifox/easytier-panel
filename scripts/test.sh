@@ -8,6 +8,7 @@ node --check tests/config_builder_test.js
 node tests/sorting_test.js
 for script in *.sh scripts/*.sh tests/*.sh; do bash -n "$script"; done
 python3 tests/runtime_test.py
+python3 tests/release_manager_test.py
 python3 tests/migration_test.py
 python3 tests/smoke_test.py
 python3 tests/login_security_test.py

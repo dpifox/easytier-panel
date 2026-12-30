@@ -1,5 +1,5 @@
 [Unit]
-Description=EasyTier Control Center Node Agent
+Description=easytier-panel Node Agent
 After=network-online.target
 Wants=network-online.target
 

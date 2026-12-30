@@ -1,4 +1,4 @@
-# EasyTier Control Center v1.0.1 升级与回滚
+# easytier-panel v1.0.1 升级与回滚
 
 适用范围为已有的 Linux 原生面板和固定目录节点。可从 v1.0.0、v0.15.0 或文件名为 v0.14.0、内部版本为 v0.13.0 的原生面板升级。面板保持 Linux 原生安装，数据库仍为 SQLite。
 

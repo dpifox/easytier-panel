@@ -17,7 +17,8 @@ import zipfile
 
 ROOT=Path(os.environ.get('ProgramFiles',r'C:\Program Files'))/'EasyTier-Agent'
 SYSTEM=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'
-TASK='ETCC-EasyTier-Agent'
+TASK='easytier-panel-Agent'
+LEGACY_TASK='ETCC-EasyTier-Agent'
 STATE=ROOT/'state'
 STOP=STATE/'stop.request'
 MARK=ROOT/'.etcc-agent'
@@ -28,8 +29,16 @@ ASSETS={
     'ARM64':('arm64','37023f8a3451c9234b17ee2089a03dc344ce90d803b5b359cb6c46682b0549b4'),
 }
 
+def task_name():
+    if not MARK.is_file():
+        return TASK
+    name = json.loads(MARK.read_bytes()).get('task',LEGACY_TASK)
+    if name not in (TASK,LEGACY_TASK):
+        raise RuntimeError('Unexpected Agent task')
+    return name
+
 def ps(source):
-    code="$ErrorActionPreference='Stop';$name='"+TASK+"';"+source
+    code="$ErrorActionPreference='Stop';$name='"+task_name()+"';"+source
     command=base64.b64encode(code.encode('utf-16le')).decode()
     return subprocess.check_output([SYSTEM/'WindowsPowerShell/v1.0/powershell.exe','-NoProfile',
                                     '-NonInteractive','-EncodedCommand',command],timeout=50).strip()
@@ -56,7 +65,7 @@ def task():
     return ps(r"""
 $t=Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
 if ($t) {
-  if ($t.Description -ne 'EasyTier Control Center Agent v1') {throw 'Task name conflict'}
+  if ($t.Description -notin @('easytier-panel Agent v1','EasyTier Control Center Agent v1')) {throw 'Task name conflict'}
   if ($t.State -eq 'Running') {'running'} else {'stopped'}
 } else {'absent'}
 """).decode('ascii')
@@ -76,7 +85,7 @@ def register():
 $a=New-ScheduledTaskAction -Execute $py -Argument $arguments -WorkingDirectory $env:SystemRoot
 $t=New-ScheduledTaskTrigger -AtStartup
 $s=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 8 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-Register-ScheduledTask -TaskName $name -TaskPath '\' -Description 'EasyTier Control Center Agent v1' -Action $a -Trigger $t -Settings $s -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+Register-ScheduledTask -TaskName $name -TaskPath '\' -Description 'easytier-panel Agent v1' -Action $a -Trigger $t -Settings $s -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
 Start-ScheduledTask -TaskName $name -TaskPath '\'
 """)
 
@@ -128,7 +137,7 @@ def install(data):
         ROOT.mkdir()
         subprocess.run([SYSTEM/'icacls.exe',ROOT,'/inheritance:r','/grant:r',
                         '*S-1-5-18:(OI)(CI)F','*S-1-5-32-544:(OI)(CI)F'],check=True)
-        MARK.write_text(json.dumps(dict(product='ETCC',root=str(ROOT),id=data['id'])))
+        MARK.write_text(json.dumps(dict(product='ETCC',task=TASK,root=str(ROOT),id=data['id'])))
     if existing!='absent':stop()
     for directory in (STATE,ROOT/'bin',ROOT/'config'):directory.mkdir(exist_ok=True)
     (ROOT/'updates').mkdir(exist_ok=True)
@@ -144,7 +153,7 @@ def install(data):
     time.sleep(3)
     if task()!='running':raise RuntimeError('Check '+str(STATE/'agent.log'))
     print('Installed:',ROOT)
-    print('Task:',TASK,' | Log:',STATE/'agent.log')
+    print('Task:',task_name(),' | Log:',STATE/'agent.log')
     print('Uninstall:',ROOT/'uninstall.cmd')
 
 def cleanup(local):

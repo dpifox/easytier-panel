@@ -83,7 +83,7 @@ def main():
 
             assert call(base, "/api/setup-status")[2]["initialized"] is False
             status, headers, html = call(base, "/")
-            assert status == 200 and b"EasyTier Control Center" in html
+            assert status == 200 and b"easytier-panel" in html
             assert headers.get("Content-Security-Policy") and headers.get("X-Content-Type-Options") == "nosniff"
             status, cors_headers, _ = call(base, "/api/me", method="OPTIONS", headers={"Origin":"https://evil.example"})
             assert status == 204 and "Access-Control-Allow-Origin" not in cors_headers

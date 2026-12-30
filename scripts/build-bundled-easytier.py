@@ -22,7 +22,7 @@ def main():
     parser.add_argument("--archives", type=Path, required=True, help="directory containing verified upstream ZIP files")
     args = parser.parse_args()
 
-    version = (ROOT / "VERSION").read_text().splitlines()[0].split()[3].removeprefix("v")
+    version = (ROOT / "VERSION").read_text().splitlines()[0].split()[-1].removeprefix("v")
     bundle = ROOT / "bundle"
     bundle.mkdir(exist_ok=True)
     packages = []

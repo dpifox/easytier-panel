@@ -151,7 +151,7 @@ def main():
         try:
             agent.apply_linux_interconnect(full, full_id, full_file)
         except RuntimeError as exc:
-            assert "already used by another active ETCC interconnect" in str(exc)
+            assert "already used by another active easytier-panel interconnect" in str(exc)
         else:
             raise AssertionError("Two interconnects cannot share gateway interfaces")
         full["lan_a_cidrs"] = []

@@ -12,4 +12,4 @@ if ($python -notlike "$env:ProgramFiles\*") {
 $payload = '@BUNDLE@'
 $bootstrap = "import sys,json,base64; assert sys.version_info >= (3,11); bundle=json.loads(base64.b64decode(sys.stdin.buffer.read())); exec(compile(base64.b64decode(bundle['files']['windows.py']),'windows.py','exec'))"
 $payload | & $python -I -B -X utf8 -c $bootstrap install
-if ($LASTEXITCODE -ne 0) { throw 'EasyTier Agent installation failed.' }
+if ($LASTEXITCODE -ne 0) { throw 'easytier-panel Agent installation failed.' }

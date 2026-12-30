@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""EasyTier Control Center. Includes a vendored WebSocket transport."""
+"""easytier-panel. Includes a vendored WebSocket transport."""
 from __future__ import annotations
 
 import sys
@@ -42,7 +42,7 @@ if os.environ.get("ET_CONFIG"):
         if key in access.KEYS or key=="JWT_SECRET":
             os.environ[key]=value
 
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.6"
 NATIVE = os.getenv("ET_NATIVE")=="1"
 STOP = threading.Event()
 ROOT = Path(__file__).resolve().parent
@@ -497,11 +497,11 @@ class ApiError(Exception):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    server_version = "EasyTierControlCenter"
+    server_version = "easytier-panel"
     sys_version = ""
 
     def version_string(self) -> str:
-        return "EasyTierControlCenter"
+        return "easytier-panel"
 
     def security_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -2443,7 +2443,7 @@ def main(ready_fd=None, *, notify=None) -> None:
             os.write(ready_fd,b"1")
             os.close(ready_fd)
         while httpd and keep_running():
-            print(f"EasyTier Control Center {APP_VERSION} listening on {BIND_ADDR}",flush=True)
+            print(f"easytier-panel {APP_VERSION} listening on {BIND_ADDR}",flush=True)
             with httpd:
                 httpd.timeout=.2
                 while keep_running() and not hasattr(httpd,"next_server"):

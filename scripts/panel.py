@@ -26,7 +26,7 @@ import access
 import login_security
 
 FILES = ("app", "agent", "bundle", "deploy", "docs", "scripts", "VERSION",
-         "README.md", "CHANGELOG.md", "start.sh", "stop.sh", "status.sh", "uninstall.sh")
+         "README.md", "CHANGELOG.md", "upgrade-online.sh", "start.sh", "stop.sh", "status.sh", "uninstall.sh")
 FORMAT = "etcc-native-v1"
 
 
@@ -385,7 +385,7 @@ def install(folder,args,folder_fd):
     previous_service=PanelService(folder,instance) if kind=="native" and instance else None
     service = None
     if not args.no_autostart:
-        service=previous_service or PanelService(folder,"etcc-panel-"+secrets.token_hex(12)+".service")
+        service=previous_service or PanelService(folder,"easytier-panel-"+secrets.token_hex(12)+".service")
         service.render(ROOT/"deploy/systemd/easytier-panel.service.in")
         service.preflight()
     elif previous_service:
@@ -458,10 +458,11 @@ def main():
     modes.add_argument("--manual",nargs="+")
     args = parser.parse_args()
     if args.op in ("install","upgrade"):
-        default = ROOT if args.op=="upgrade" and (ROOT/".etcc").exists() else Path.cwd()/"easytier-panel"
+        default = ROOT if args.op=="upgrade" and (ROOT/".etcc").exists() else Path("/opt/easytier-panel")
         chosen = args.dir
         if not chosen and sys.stdin.isatty():
-            chosen = input(f"面板安装目录 [{default}]：").strip()
+            title = "现有面板安装目录" if args.op=="upgrade" else "面板安装目录"
+            chosen = input(f"{title} [{default}]：").strip()
         path = Path(chosen or default).expanduser()
         require(not path.is_symlink() and not any(ord(c)<32 for c in str(path)),"请指定真实目录，路径不能含控制字符")
         folder = path.resolve()
@@ -472,7 +473,10 @@ def main():
             require(str(folder) not in ("/opt","/etc","/home","/root","/usr","/srv","/var","/tmp","/run")
                     and folder!=Path.cwd() and folder not in Path.cwd().parents,
                     "请选择独立的面板子目录，不能将当前目录、上级目录或系统公共目录作为安装目录")
-            folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+            try:
+                folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+            except PermissionError:
+                raise SystemExit(f"无权创建 {folder}，请使用有写入权限的账号，或重新运行并输入其他安装目录。") from None
     else:
         require(not args.dir and not args.no_autostart,"请在已安装的面板目录执行，启停和卸载不接受安装参数")
         folder = ROOT

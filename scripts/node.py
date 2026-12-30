@@ -95,7 +95,8 @@ def managed_unit():
     if not UNIT.exists():
         return None
     lines = UNIT.read_text().splitlines()
-    require("Description=EasyTier Control Center Node Agent" in lines and "User="+NAME in lines,
+    descriptions = {"Description=easytier-panel Node Agent", "Description=EasyTier Control Center Node Agent"}
+    require(descriptions.intersection(lines) and "User="+NAME in lines,
             "发现同名的其他服务，已停止")
     env = next((Path(x.split("=",1)[1]) for x in lines if x.startswith("EnvironmentFile=")),None)
     if env == OLD_ENV:
@@ -125,7 +126,15 @@ def verify_account(marker):
 
 
 def removal_units():
-    path=UNIT.with_name("etcc-agent-remove.path")
+    # Keep the existing trigger on reinstall, including a dangling enablement link.
+    def present(unit):
+        return any(os.path.lexists(p) for p in (unit,unit.with_suffix(".service"),
+                   unit.parent/"multi-user.target.wants"/unit.name))
+    path=UNIT.with_name("easytier-panel-agent-remove.path")
+    legacy=UNIT.with_name("etcc-agent-remove.path")
+    if present(legacy):
+        require(not present(path), "检测到新旧两套节点卸载服务，停止操作")
+        path=legacy
     service=path.with_suffix('.service')
     link=path.parent/'multi-user.target.wants'/path.name
     for f in (path,service):
@@ -147,7 +156,7 @@ def register_removal(home,root,script,base):
          f"exec(compile(d,'remove.py','exec'))")
     write(service,f"""# ETCC removal v1
 [Unit]
-Description=EasyTier confirmed node removal
+Description=easytier-panel confirmed node removal
 After=network-online.target
 [Service]
 Type=oneshot
@@ -157,7 +166,7 @@ UMask=0077
 """,0o644)
     write(path,f"""# ETCC removal v1
 [Unit]
-Description=EasyTier removal requests
+Description=easytier-panel removal requests
 [Path]
 PathExists={root}/state/retire.request
 [Install]
