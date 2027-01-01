@@ -4,6 +4,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 python3 -m compileall -q app agent tests scripts
 node --check app/static/app.js
+node --check app/static/operations.js
+node --check app/static/qr.js
+node --check tests/control_browser.js
+node --check tests/operations_test.js
 node --check tests/config_builder_test.js
 node tests/sorting_test.js
 for script in *.sh scripts/*.sh tests/*.sh; do bash -n "$script"; done
@@ -16,6 +20,7 @@ python3 tests/communication_test.py
 python3 tests/upgrade_policy_test.py
 python3 tests/upgrade_test.py
 python3 tests/policy_test.py
+python3 tests/control_test.py
 python3 tests/managed_test.py
 python3 tests/installer_test.py
 python3 tests/panel_service_test.py

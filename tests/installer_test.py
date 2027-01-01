@@ -129,6 +129,25 @@ with tempfile.TemporaryDirectory() as tmp:
     run(ROOT/"install.sh","--dir",folder,ok=False)
     run(folder/"uninstall.sh",answer="cancel",ok=False)
     assert api("/api/me")["role"]=="owner"
+    # A partial v1.1.0 upload must fail before stopping or migrating the old panel.
+    broken=work/"partial"
+    for name in panel.FILES:
+        if (ROOT/name).is_dir():
+            shutil.copytree(ROOT/name,broken/name,ignore=shutil.ignore_patterns("__pycache__"))
+        else:
+            shutil.copy2(ROOT/name,broken/name)
+    orig_pid=(folder/"data/panel.lock").read_text()
+    for name in ("app/quality.py","app/static/qr.js","app/static/operations.js"):
+        (broken/name).unlink()
+        run(broken/"scripts/upgrade.sh","--dir",folder,ok=False)
+        shutil.copy2(ROOT/name,broken/name)
+        assert (folder/"data/panel.lock").read_text()==orig_pid and api("/api/me")["role"]=="owner"
+    archive=next((broken/"bundle").glob("*.tar.gz"))
+    with archive.open("r+b") as f:
+        f.write(b"bad")
+    run(broken/"scripts/upgrade.sh","--dir",folder,ok=False)
+    assert (folder/"data/panel.lock").read_text()==orig_pid and api("/api/me")["role"]=="owner"
+    shutil.rmtree(broken)
     run(folder/"stop.sh")
     assert offline(url) and "已停止" in run(folder/"status.sh")
     run(folder/"stop.sh")

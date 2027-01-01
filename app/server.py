@@ -9,6 +9,9 @@ import zlib
 import os
 import subprocess
 import policy
+import control
+import copy
+import quality
 import login_security
 import transport
 from contextlib import closing
@@ -66,7 +69,7 @@ def encode_logo(data):
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.1.0"
 NATIVE = os.getenv("ET_NATIVE")=="1"
 STOP = threading.Event()
 ROOT = Path(__file__).resolve().parent
@@ -328,6 +331,7 @@ def init_db() -> None:
       WHEN EXISTS (SELECT 1 FROM agent_commands WHERE machine_id=NEW.machine_id AND command_type='upgrade_agent' AND status IN ('pending','running'))
       BEGIN SELECT RAISE(ABORT,'节点正在升级，请稍后重试'); END;""")
     policy.migrate(con)
+    control.migrate(con)
     RUNTIME.limit = policy.settings(con)["managed_mb"] * policy.MIB
     # Backward-compatible schema upgrades for databases created by v0.6.0.
     upgrades = {
@@ -678,6 +682,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     machine=self.agent_machine(db)
                     if transport.config(db,machine['team_id'])['mode']!='auto':
                         raise ApiError(409,"Polling only")
+                try: self.agent_source=SECURITY.identify(self.client_address[0],self.headers)['client_ip']
+                except ValueError: self.agent_source=None
                 transport.serve(self,db_connect,machine,STOP,ApiError)
                 return
             if method == "GET" and path == "/uninstall.sh":
@@ -735,6 +741,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if path.startswith("/agent/v1/"):
                     self.agent_api(con, path, method); return
                 user_id, user = self.current_user(con)
+                if path == "/api/quality" and method=="GET":
+                    team=self.require_team_role(con,user_id,ROLES)
+                    con.execute("BEGIN")
+                    return self.send_json(200,quality.snapshot(con,team))
+                control_match=re.fullmatch(r"/api/networks/([^/]+)/control(?:/(secret|preview|apply|portal|reply))?",path)
+                if control_match:
+                    try:
+                        return self.api_control(con,user_id,*control_match.groups(),method,query)
+                    except (ValueError,TypeError,KeyError,AttributeError,IndexError) as exc:
+                        raise ApiError(400,str(exc) if isinstance(exc,ValueError) else "参数格式错误，请检查输入")
+
                 if path == "/api/agent-uninstall" and method == "GET":
                     self.require_team_role(con,user_id,("owner","admin","operator"))
                     url = PUBLIC_BASE_URL + "/uninstall.sh" if PUBLIC_BASE_URL else ""
@@ -1012,6 +1029,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         team_id = self.require_team_role(con,user_id,ROLES)
         if method == "GET":
             rows = con.execute("""SELECT id,name,notes,hostname,os,created_at,transport,can_retire,can_upgrade,agent_url,
+              (SELECT address FROM node_addresses WHERE machine_id=machines.id) AS address,
               (SELECT status FROM agent_commands c WHERE c.machine_id=machines.id AND c.command_type='upgrade_agent' AND status IN ('pending','running') LIMIT 1) AS upgrading,
               (SELECT status FROM agent_commands c WHERE c.machine_id=machines.id AND c.command_type='uninstall' AND status IN ('pending','running') LIMIT 1) AS retiring,
               CASE WHEN agent_token_hash IS NULL THEN 'unpaired'
@@ -1366,7 +1384,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if network["cidr"]:
                     if policy.blocked(policy.summary(con,network["team_id"],machine_id))["all"]:
                         raise ApiError(409,"请先解除节点配额暂停")
-                    text=managed.initial(network,ip,instance_name,instance_id)
+                    try:
+                        text=control.initial(con,network,managed.initial(network,ip,instance_name,instance_id))
+                    except ValueError as e:
+                        raise ApiError(400,str(e))
                     payload=dict(instance_id=instance_id,instance_name=instance_name,config_version=1,toml=text,force=False)
                     con.execute("INSERT INTO configs VALUES(?,?,?,?,?,?)",(uid(),instance_id,1,text,user_id,utcnow()))
                     con.execute("UPDATE node_instances SET config_version=1,desired_state='running' WHERE id=?",(instance_id,))
@@ -1400,6 +1421,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_json(200,{"bound":bound})
 
     def api_config(self, con: sqlite3.Connection, user_id: str, instance_id: str, method: str) -> None:
+        self.require_team_role(con,user_id,("owner","admin","operator"))
         inst = con.execute("SELECT * FROM node_instances WHERE id=?",(instance_id,)).fetchone()
         if not inst or not has_role(con,user_id,inst["team_id"],ROLES):
             raise ApiError(404,"Instance not found")
@@ -1425,7 +1447,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def api_deploy(self, con, user_id, instance_id, save=False):
         body = self.json_body()
-        con.execute("BEGIN IMMEDIATE")
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            result=self.stage_deploy(con,user_id,instance_id,body,save)
+        self.send_json(200 if save else 202,result)
+
+    def stage_deploy(self,con,user_id,instance_id,body,save=True,managed_change=False):
         inst = con.execute("SELECT * FROM node_instances WHERE id=?",(instance_id,)).fetchone()
         if not inst or not has_role(con,user_id,inst["team_id"],("owner","admin","operator")):
             raise ApiError(403,"无权下发配置")
@@ -1442,55 +1469,188 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if blocked["all"] or instance_id in blocked["instances"]:
             raise ApiError(409, "已达到流量上限，请先调整或重置配额")
         name = inst["instance_name"]
-        with con:
-            if save:
-                text = body.get("toml")
-                data = parse_config(text)
-                network = con.execute("SELECT * FROM networks WHERE id=?",(inst["network_id"],)).fetchone()
-                if network["cidr"]:
-                    ident=data.get("network_identity")
-                    if not isinstance(ident,dict) or ident.get("network_name")!=network["network_name"] or ident.get("network_secret")!=network["network_secret"]:
-                        raise ApiError(400,"网络标识和密钥须与主网络一致")
-                    if not data.get("ipv4") or data.get("dhcp"):
-                        raise ApiError(400,"托管网段要求静态 IPv4，请使用自动分配的地址")
-                    try: ip=managed.reserve(con,inst["network_id"],network["cidr"],data["ipv4"],instance_id)
-                    except ValueError as exc: raise ApiError(400,str(exc))
-                    if data["ipv4"]!=ip: raise ApiError(400,"请使用完整地址 "+ip)
-                    con.execute("UPDATE node_instances SET reserved_ip=? WHERE id=?",(ip,instance_id))
-                name = data.get("instance_name",name)
-                if not isinstance(name,str) or not name.strip() or name!=name.strip() or len(name)>128:
-                    raise ApiError(400,"实例名称应为 1 至 128 字符，首尾不能有空格")
-                if con.execute("SELECT 1 FROM node_instances WHERE machine_id=? AND instance_name=? AND id<>?",(inst["machine_id"],name,instance_id)).fetchone():
-                    raise ApiError(409,"同一节点的实例名称必须唯一")
-                if "ipv4" in data:
-                    try: ipaddress.IPv4Interface(str(data["ipv4"]))
-                    except ValueError: raise ApiError(400,"虚拟 IPv4 格式错误，自动分配请移除 ipv4")
-                    if data.get("dhcp"): raise ApiError(400,"静态地址不能与 DHCP 同时启用")
+        if save:
+            text = body.get("toml")
+            data = parse_config(text)
+            network = con.execute("SELECT * FROM networks WHERE id=?",(inst["network_id"],)).fetchone()
+            if network["cidr"]:
+                ident=data.get("network_identity")
+                if not isinstance(ident,dict) or ident.get("network_name")!=network["network_name"] or ident.get("network_secret")!=network["network_secret"]:
+                    raise ApiError(400,"网络标识和密钥须与主网络一致")
+                if not data.get("ipv4") or data.get("dhcp"):
+                    raise ApiError(400,"托管网段要求静态 IPv4，请使用自动分配的地址")
+                try: ip=managed.reserve(con,inst["network_id"],network["cidr"],data["ipv4"],instance_id)
+                except ValueError as exc: raise ApiError(400,str(exc))
+                if data["ipv4"]!=ip: raise ApiError(400,"请使用完整地址 "+ip)
+                con.execute("UPDATE node_instances SET reserved_ip=? WHERE id=?",(ip,instance_id))
+            name = data.get("instance_name",name)
+            if not isinstance(name,str) or not name.strip() or name!=name.strip() or len(name)>128:
+                raise ApiError(400,"实例名称应为 1 至 128 字符，首尾不能有空格")
+            if con.execute("SELECT 1 FROM node_instances WHERE machine_id=? AND instance_name=? AND id<>?",(inst["machine_id"],name,instance_id)).fetchone():
+                raise ApiError(409,"同一节点的实例名称必须唯一")
+            if "ipv4" in data:
+                try: ipaddress.IPv4Interface(str(data["ipv4"]))
+                except ValueError: raise ApiError(400,"虚拟 IPv4 格式错误，自动分配请移除 ipv4")
+                if data.get("dhcp"): raise ApiError(400,"静态地址不能与 DHCP 同时启用")
+            try:
+                normalize_agent_config(text,instance_id,name)
+            except ValueError:
+                raise ApiError(400,"请使用单行 instance_name 并移除自定义 instance_id")
+            if cfg and cfg["toml"]==text and name==inst["instance_name"]:
+                return {"config_version":cfg["version"],"deployment_status":"unchanged"}
+            if not managed_change:
                 try:
-                    normalize_agent_config(text,instance_id,name)
-                except ValueError:
-                    raise ApiError(400,"请使用单行 instance_name 并移除自定义 instance_id")
-                if cfg and cfg["toml"]==text and name==inst["instance_name"]:
-                    self.send_json(200,{"config_version":cfg["version"],"deployment_status":"unchanged"})
-                    return
-                version = inst["config_version"]+1
-                con.execute("INSERT INTO configs(id,instance_id,version,toml,created_by,created_at) VALUES(?,?,?,?,?,?)",(uid(),instance_id,version,text,user_id,utcnow()))
-                con.execute("UPDATE node_instances SET config_version=?,instance_name=?,virtual_ipv4=? WHERE id=?",(version,name,data.get("ipv4"),instance_id))
-                opts = policy.settings(con)
-                if opts["auto"]:
-                    con.execute("DELETE FROM configs WHERE instance_id=? AND version NOT IN (SELECT version FROM configs WHERE instance_id=? ORDER BY version DESC LIMIT ?)",(instance_id,instance_id,opts["revisions"]))
-                audit(con,inst["team_id"],user_id,"save_config","instance",instance_id,{"version":version})
+                    control.track_edit(con,inst,data,tomllib.loads(cfg["toml"]) if cfg else {})
+                except (ValueError,TypeError,AttributeError) as exc:
+                    raise ApiError(400,str(exc)) from exc
+            version = inst["config_version"]+1
+            con.execute("INSERT INTO configs(id,instance_id,version,toml,created_by,created_at) VALUES(?,?,?,?,?,?)",(uid(),instance_id,version,text,user_id,utcnow()))
+            con.execute("UPDATE node_instances SET config_version=?,instance_name=?,virtual_ipv4=? WHERE id=?",(version,name,data.get("ipv4"),instance_id))
+            opts = policy.settings(con)
+            if opts["auto"]:
+                con.execute("DELETE FROM configs WHERE instance_id=? AND version NOT IN (SELECT version FROM configs WHERE instance_id=? ORDER BY version DESC LIMIT ?)",(instance_id,instance_id,opts["revisions"]))
+            audit(con,inst["team_id"],user_id,"save_config","instance",instance_id,{"version":version})
+        else:
+            version,text = cfg["version"],cfg["toml"]
+        payload = dict(instance_id=instance_id,instance_name=name,config_version=version,toml=text,force=not save)
+        command_id = uid()
+        con.execute("""UPDATE agent_commands SET status='failed',completed_at=?,result_json=?,payload_json='{}'
+            WHERE instance_id=? AND command_type='deploy_config' AND status='pending'""",
+            (utcnow(),json.dumps({"error":"已由更新的下发任务替代"},ensure_ascii=False),instance_id))
+        con.execute("INSERT INTO agent_commands(id,team_id,machine_id,instance_id,command_type,payload_json,status,result_json,created_by,created_at) VALUES(?,?,?,?,? ,?,'pending','{}',?,?)",(command_id,inst["team_id"],inst["machine_id"],instance_id,"deploy_config",json.dumps(payload,ensure_ascii=False),user_id,utcnow()))
+        con.execute("UPDATE node_instances SET desired_state='running' WHERE id=?",(instance_id,))
+        audit(con,inst["team_id"],user_id,"deploy_config" if save else "force_deploy","instance",instance_id,{"command_id":command_id,"version":version})
+        return dict(instance_id=instance_id,config_version=version,command_id=command_id,status="queued",deployment_status="queued")
+
+    def api_control(self,db,user,nid,op,method,query):
+        team=self.require_team_role(db,user,("owner","admin","operator"))
+        if (method,op) not in (("GET",None),("GET","secret"),("GET","reply"),("POST","portal"),("POST","preview"),("POST","apply")):
+            raise ApiError(405,"Method not allowed")
+        body=self.json_body(2*1024*1024) if method=="POST" else {}
+        db.execute("BEGIN IMMEDIATE" if method=="POST" else "BEGIN")
+        net=db.execute("SELECT * FROM networks WHERE id=? AND team_id=?",(nid,team)).fetchone()
+        if not net: raise ApiError(404,"网络不存在")
+        if op=="secret":
+            return self.send_json(200,{"secret":net['network_secret']})
+        if op=='reply':
+            cid=query.get('id',[''])[0]
+            r=db.execute("""SELECT c.status FROM agent_commands c JOIN node_instances i ON c.instance_id=i.id
+               WHERE c.id=? AND c.team_id=? AND c.created_by=? AND i.network_id=? AND c.command_type='portal_read'""",
+               (cid,team,user,nid)).fetchone()
+            if not r: raise ApiError(404,'查询任务不存在')
+            result=control.replies((user,cid)) if r[0]=='succeeded' else None
+            return self.send_json(200,dict(status=r[0],result=result))
+        profile,acl,_=control.settings(db,nid)
+        revision=control.fingerprint(db,net)
+        rows=db.execute("""SELECT i.*,m.core_version,m.agent_version,m.name machine FROM node_instances i
+                JOIN machines m ON m.id=i.machine_id WHERE network_id=? AND i.team_id=? ORDER BY i.id""",(nid,team)).fetchall()
+        iid=body.get('instance') or query.get('instance',[''])[0]
+        inst=next((r for r in rows if r['id']==iid),None)
+        if iid and not inst: raise ApiError(404,'实例不属于当前网络')
+        if op is None:
+            view=dict(revision=revision,profile=profile,acl=acl,overridden=[r['id'] for r in rows if control.personal(db,r['id'])[0]])
+            view['reserved']=[c['virtual_ip'] for r in rows for c in control.personal(db,r['id'])[1].get('clients',[])]
+            if inst:
+                own,portal,_=control.personal(db,iid)
+                data=tomllib.loads(control.current(db,iid))
+                view.update(overrides=own,effective={k:control.read_field(data,k) for k in control.FIELDS},
+                            portal=control.portal_view(data,portal,control.modern(inst['core_version'])),
+                            history=[dict(r) for r in db.execute("""SELECT c.version,c.created_at,u.display_name FROM configs c
+                              LEFT JOIN users u ON c.created_by=u.id WHERE c.instance_id=? ORDER BY c.version DESC""",(iid,))])
+            return self.send_json(200,view)
+        if op=='portal':
+            if not inst or not inst['bound']: raise ApiError(409,'请先绑定节点')
+            if tuple(map(int,re.findall(r'\d+',inst['agent_version'])[:3])) < (1,1,0):
+                raise ApiError(409,'请先升级 Agent 到 1.1.0 并等待心跳')
+            name=body.get('client','')
+            cfg=tomllib.loads(control.current(db,iid)).get('vpn_portal_config')
+            if not cfg: raise ApiError(409,'请先启用 VPN Portal')
+            clients=control.personal(db,iid)[1].get('clients',[]) or cfg.get('clients',[])
+            if name and name not in [c['name'] for c in clients]: raise ApiError(409,'请先保存客户端')
+            cid=uid()
+            payload=dict(instance_id=iid,client=name,expires=int(time.time())+90)
+            db.execute("""INSERT INTO agent_commands(id,team_id,machine_id,instance_id,command_type,payload_json,status,created_by,created_at)
+                         VALUES(?,?,?,?,'portal_read',?,'pending',?,?)""",(cid,team,inst['machine_id'],iid,json.dumps(payload),user,utcnow()))
+            audit(db,team,user,"portal_read","instance",iid)
+            db.commit()
+            return self.send_json(202,{"id":cid})
+        if body.get('revision')!=revision: raise ApiError(409,'网络或实例已发生变化，请刷新后重新预览')
+        kind=body.get('kind')
+        value=body.get('value')
+        if kind in ('acl','profile','rotate'):
+            self.require_team_role(db,user,("owner","admin"))
+            if not net['cidr']: raise ApiError(409,'请先设置托管网段')
+            targets=rows
+        elif kind in ('overrides','portal','restore','edit') and inst and inst['bound']:
+            targets=[inst]
+        else: raise ApiError(400,'操作或实例无效')
+        newprofile=control.validate_fields(value) if kind=='profile' else profile
+        newacl=control.validate_acl(value) if kind=='acl' else acl
+        if kind in ('profile','acl','rotate'):
+            db.execute("""INSERT INTO network_controls(network_id,profile,acl,revision) VALUES(?,?,?,1)
+                ON CONFLICT(network_id) DO UPDATE SET profile=excluded.profile,acl=excluded.acl,revision=revision+1""",
+                (nid,json.dumps(newprofile),json.dumps(newacl)))
+        if kind=='rotate':
+            secret=secrets.token_urlsafe(32)
+            db.execute("UPDATE networks SET network_secret=?,updated_at=? WHERE id=?",(secret,utcnow(),nid))
+        changes=[]
+        for row in targets:
+            rid=row['id']
+            text=control.current(db,rid)
+            old=tomllib.loads(text)
+            data=copy.deepcopy(old)
+            own,portal,_=control.personal(db,rid)
+            if kind=='acl':
+                if old.get('acl') and (not acl.get('enabled') or old['acl']!=control.chain(acl)):
+                    raise ApiError(409,row['machine']+' 已有自定义 ACL，请先在专家模式核对，不能自动覆盖')
+                if newacl['enabled']: data['acl']=control.chain(newacl)
+                else: data.pop('acl',None)
+            if kind=='rotate':
+                data['network_identity']['network_secret']=secret
+            if kind=='profile':
+                control.apply_fields(data,newprofile,own,(set(profile)|set(newprofile))-set(own))
+            if kind=='overrides':
+                updated=control.validate_fields(value,True)
+                control.apply_fields(data,profile,updated,set(profile)|set(own)|set(updated))
+                own=updated
+            if kind=='portal':
+                if not row['core_version']: raise ApiError(409,'等待 Core 上报版本后再编辑 VPN Portal')
+                portal=control.portal_change(db,net,row,data,value,portal,control.modern(row['core_version']))
+            if kind in ('portal','overrides'):
+                db.execute("""INSERT INTO instance_controls(instance_id,overrides,portal,revision) VALUES(?,?,?,1)
+                    ON CONFLICT(instance_id) DO UPDATE SET overrides=excluded.overrides,portal=excluded.portal,revision=revision+1""",
+                    (rid,json.dumps(own),json.dumps(portal)))
+            if kind=='restore':
+                prev=db.execute('SELECT toml FROM configs WHERE instance_id=? AND version=?',(rid,value)).fetchone()
+                if not prev: raise ApiError(404,'历史版本已不存在')
+                data=tomllib.loads(prev[0])
+                if net['cidr']: data['network_identity']['network_secret']=net['network_secret']
+                if acl.get('enabled'): data['acl']=control.chain(acl)
+                if portal:
+                    data.pop('vpn_portal_config',None)
+                    if 'vpn_portal_config' in old: data['vpn_portal_config']=old['vpn_portal_config']
+                proposed=control.rewrite(prev[0],data)
+            elif kind=='edit':
+                proposed=value
+                data=parse_config(proposed)
+                if body.get('base_version')!=row['config_version']: raise ApiError(409,'配置版本已变化，请刷新')
             else:
-                version,text = cfg["version"],cfg["toml"]
-            payload = dict(instance_id=instance_id,instance_name=name,config_version=version,toml=text,force=not save)
-            command_id = uid()
-            con.execute("""UPDATE agent_commands SET status='failed',completed_at=?,result_json=?,payload_json='{}'
-                WHERE instance_id=? AND command_type='deploy_config' AND status='pending'""",
-                (utcnow(),json.dumps({"error":"已由更新的下发任务替代"},ensure_ascii=False),instance_id))
-            con.execute("INSERT INTO agent_commands(id,team_id,machine_id,instance_id,command_type,payload_json,status,result_json,created_by,created_at) VALUES(?,?,?,?,? ,?,'pending','{}',?,?)",(command_id,inst["team_id"],inst["machine_id"],instance_id,"deploy_config",json.dumps(payload,ensure_ascii=False),user_id,utcnow()))
-            con.execute("UPDATE node_instances SET desired_state='running' WHERE id=?",(instance_id,))
-            audit(con,inst["team_id"],user_id,"deploy_config" if save else "force_deploy","instance",instance_id,{"command_id":command_id,"version":version})
-        self.send_json(200 if save else 202,dict(instance_id=instance_id,config_version=version,command_id=command_id,status="queued",deployment_status="queued"))
+                proposed=control.rewrite(text,data)
+            if text==proposed: continue
+            if not row['bound']:
+                raise ApiError(409,row['machine']+' 有已解绑的保留配置，请先恢复绑定再统一修改')
+            result=self.stage_deploy(db,user,rid,dict(toml=proposed,base_version=row['config_version']),
+                                     managed_change=kind not in ('restore','edit'))
+            peers=[r[0] for r in db.execute("""SELECT n.name FROM node_instances i JOIN networks n ON n.id=i.network_id
+                      WHERE i.machine_id=? AND i.bound=1 AND i.id<>?""",(row['machine_id'],rid))]
+            changes.append(dict(id=rid,name=row['machine'],version=result['config_version'],others=peers,
+                                fields=control.diff(old,data),command=result.get('command_id') if op=='apply' else None))
+        if op=='apply':
+            audit(db,team,user,'control_'+kind,'network',nid,{'count':len(changes)})
+            db.commit()
+        else:
+            db.rollback()
+        self.send_json(200,dict(changes=changes,applied=op=='apply'))
 
     def api_easytier_settings(self, con: sqlite3.Connection, user_id: str, method: str) -> None:
         team_id = self.require_team_role(con, user_id, ("owner",))
@@ -2167,9 +2327,15 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
             self.send_json(200,{"machine_id":machine["id"],"agent_token":agent_token,"poll_interval_seconds":transport.config(con,machine["team_id"])["poll"]}); return
         if path == "/agent/v1/heartbeat" and method == "POST":
             machine = self.agent_machine(con); body = self.json_body(); now = utcnow()
+            try:
+                source = getattr(self,'agent_source',None) or SECURITY.identify(self.client_address[0],self.headers)['client_ip']
+            except (ValueError,AttributeError):
+                source = None
             with con:
                 con.execute("BEGIN IMMEDIATE")
                 machine=self.agent_machine(con)
+                if source:
+                    con.execute("INSERT OR REPLACE INTO node_addresses VALUES(?,?)",(machine['id'],str(source)))
                 agent_url = str(body.get("panel_url") or "")[:1024]
                 con.execute("UPDATE machines SET agent_url=?,transport=?,can_retire=?,can_upgrade=? WHERE id=?",(agent_url,"ws" if getattr(self,"is_ws",False) else "http",int(body.get("can_retire") is True),int(body.get("can_upgrade") is True),machine["id"]))
                 con.execute("UPDATE machines SET hostname=?,os=?,agent_version=?,core_version=?,cli_version=?,core_running=?,agent_status='online',last_seen_at=? WHERE id=?",(str(body.get("hostname","")),str(body.get("os","")),str(body.get("agent_version","")),str(body.get("core_version") or ""),str(body.get("cli_version") or ""),1 if body.get("core_running") else 0,now,machine["id"]))
@@ -2253,6 +2419,12 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
             if row["status"]!="running":
                 raise ApiError(409,"Command not claimed")
             result = body.get("result",{}) if isinstance(body.get("result",{}),dict) else {"detail":str(body.get("result"))}
+            if row["command_type"]=="portal_read":
+                if status=="succeeded" and len(json.dumps(result))<=65536:
+                    control.replies((row["created_by"],command_id),result)
+                else:
+                    status="failed"
+                result={"status":status}
             if row["command_type"]=="upgrade_agent" and status=="succeeded":
                 manifest = json.loads(row["payload_json"])
                 target = manifest["version"]
@@ -2438,7 +2610,13 @@ def maintenance_loop() -> None:
         except (OSError, ValueError) as exc:
             print(f"Could not check EasyTier update settings: {exc}", flush=True)
         if STOP.wait(60):return
+        control.replies()  # Purge expired one-use exports even when the portal is idle.
         cleanup_storage()
+        try:
+            with closing(db_connect()) as stats:
+                quality.sample(stats)
+        except Exception as exc:
+            print(f"Link sampling failed: {type(exc).__name__}",flush=True)
 
 
 def main(ready_fd=None, *, notify=None) -> None:

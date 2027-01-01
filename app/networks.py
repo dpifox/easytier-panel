@@ -28,6 +28,11 @@ def address(block, value):
 def reserve(con,nid,cidr,requested,exclude=''):
     block = subnet(cidr)
     used = {r[0] for r in con.execute("SELECT reserved_ip FROM node_instances WHERE network_id=? AND id<>?",(nid,exclude))}
+    for record, in con.execute("""SELECT c.portal FROM instance_controls c JOIN node_instances i
+            ON c.instance_id=i.id WHERE i.network_id=?""",(nid,)):
+        portal=json.loads(record)
+        if portal.get("modern"):
+            used.update(c["virtual_ip"] for c in portal.get("clients",[]))
     if requested:
         ip = address(block, requested)
         if ip in used:

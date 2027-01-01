@@ -92,6 +92,7 @@ def serve(handler,connect,machine,stop,api_error):
             if not isinstance(path,str) or not re.fullmatch(r'/agent/v1/(heartbeat|commands/next|commands/[a-f0-9-]{36}/result)',path):break
             response={}
             adapter=object.__new__(type(handler))
+            adapter.agent_source=getattr(handler,'agent_source',None)
             adapter.headers={'Authorization':handler.headers['Authorization'],'X-ETCC-Claim':str(req.get('claim',''))}
             adapter.is_ws=True
             adapter.json_body=lambda:req.get('body',{})

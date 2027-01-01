@@ -1,5 +1,5 @@
 const vm=require('node:vm'),fs=require('node:fs'),assert=require('node:assert/strict');
-const source=fs.readFileSync(__dirname+'/../app/static/app.js','utf8');
+const source=fs.readFileSync(__dirname+'/../app/static/operations.js','utf8')+'\n'+fs.readFileSync(__dirname+'/../app/static/app.js','utf8');
 const store=new Map(),events={},app={},dom={documentElement:{dataset:{}},addEventListener:(ev,fn)=>events[ev]=fn,
  querySelector:s=>s==='#app'?app:null,querySelectorAll:()=>[]};
 const ctx={document:dom,window:{addEventListener(){}},matchMedia:()=>({matches:false}),location:{hash:'#nodes'},

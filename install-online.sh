@@ -15,8 +15,14 @@ fi
 script_source="${BASH_SOURCE[0]:-}"
 run_online() {
   # When Bash itself reads the script from a pipe, keep prompts on the terminal.
-  if [[ -z "$script_source" && ! -t 0 && -r /dev/tty && "${1:-}" != "--help" ]]; then
-    exec </dev/tty || { echo '请先下载脚本，再从终端运行。' >&2; exit 1; }
+  if [[ -z "$script_source" && ! -t 0 ]]; then
+    # /dev/tty can exist even when there is no controlling terminal (SSH/CI).
+    # Never consume the script stream as answers or a password.
+    if { : </dev/tty; } 2>/dev/null; then
+      exec </dev/tty
+    else
+      exec </dev/null
+    fi
   fi
   exec "$python" -I -B /dev/fd/3 install "$@" 3<<'ETCC_RELEASE_PY'
 """Builds into two self-contained shell entry points. No third-party Python packages."""
@@ -97,13 +103,35 @@ def fetch(url):
         time.sleep(2**attempt)
 
 
-def latest():
+def latest_release():
     with fetch(API) as response:
         data = response.read(4*1024**2+1)
     require(len(data) <= 4*1024**2, "GitHub 版本信息过大")
     release = json.loads(data)
     require(isinstance(release, dict) and release.get("draft") is False and release.get("prerelease") is False,
             "GitHub 未返回可用的正式版")
+    return release
+
+
+def asset_info(release, name):
+    assets = release.get("assets")
+    require(isinstance(assets, list), "缺少发布附件列表")
+    matches = [a for a in assets if isinstance(a,dict) and a.get("name")==name and a.get("state")=="uploaded"]
+    if not matches:
+        return None
+    require(len(matches)==1, "发布附件重名，已停止")
+    item = matches[0]
+    url = f"https://github.com/{REPO}/releases/download/{release['tag_name']}/{name}"
+    require(item.get("browser_download_url")==url, "附件地址与仓库、版本或文件名不一致")
+    require(type(item.get("size")) is int and 0 < item["size"] <= MAX_BYTES, "附件大小无效或超过 256 MiB")
+    digest = item.get("digest")
+    require(isinstance(digest,str) and re.fullmatch("sha256:[0-9a-f]{64}", digest),
+            f"{name} 缺少 GitHub SHA-256，停止安装。请检查 Release 附件")
+    return url, item["size"], digest[7:]
+
+
+def latest():
+    release = latest_release()
     raw_tag = release.get("tag_name")
     require(isinstance(raw_tag,str), "缺少 GitHub 版本标签")
     tag = raw_tag
@@ -112,24 +140,13 @@ def latest():
             tag = raw_tag[len(product)+1:]
             break
     version(tag)
-    assets = release.get("assets")
-    require(isinstance(assets, list), "缺少发布附件列表")
     for product in PRODUCTS:
         for ending in (f"-{prefix}{tag.removeprefix('v')}{ext}"
                        for ext in (".zip", ".tar.gz") for prefix in ("v","")):
             name = product + ending
-            matches = [a for a in assets if isinstance(a,dict) and a.get("name") == name and a.get("state")=="uploaded"]
-            if not matches:
-                continue
-            require(len(matches)==1, "发布附件重名，已停止")
-            item = matches[0]
-            url = f"https://github.com/{REPO}/releases/download/{raw_tag}/{name}"
-            require(item.get("browser_download_url")==url, "附件地址与仓库、版本或文件名不一致")
-            require(type(item.get("size")) is int and 0 < item["size"] <= MAX_BYTES, "附件大小无效或超过 256 MiB")
-            digest = item.get("digest")
-            require(isinstance(digest,str) and re.fullmatch("sha256:[0-9a-f]{64}", digest),
-                    "附件缺少 GitHub SHA-256，停止安装。请检查 Release 附件")
-            return tag, name, url, item["size"], digest[7:]
+            details = asset_info(release, name)
+            if details:
+                return tag, name, *details
     raise ValueError(f"{tag} 没有匹配版本的面板发行包，请在 Releases 上传 easytier-panel-v{tag.removeprefix('v')}.zip 或 .tar.gz")
 
 
@@ -208,12 +225,17 @@ def inspect(folder):
     require(folder.is_dir() and marker.is_file() and not marker.is_symlink(),
             "没有找到 .etcc 安装标记，请填写原安装目录，首次部署请用安装脚本")
     require(folder.stat().st_uid==os.geteuid(), "请使用原安装目录的所有者身份运行升级")
-    require((folder/"data/data.db").is_file() and (folder/"data/config.env").is_file(), "缺少原数据库或配置文件")
+    for item in (folder/"data/data.db", folder/"data/config.env"):
+        require(not item.parent.is_symlink() and not item.is_symlink() and item.is_file() and item.stat().st_nlink==1,
+                f"缺少原数据库或配置文件，或发现异常链接 {item}")
     with marker.open(encoding="utf-8") as f:
         data = json.loads(f.read(4096))
     require(isinstance(data,dict) and data.get("format")=="etcc-native-v1" and data.get("path")==str(folder),
             "安装标记与路径不符。旧 Docker 或旧 systemd 安装请按 README 迁移")
-    return installed_version(folder), bool(data.get("service"))
+    service = data.get("service")
+    require(service is None or isinstance(service,str) and re.fullmatch(r"(?:easytier|etcc)-panel-[a-f0-9]{24}\.service",service),
+            "面板服务标记无效，已停止")
+    return installed_version(folder), service
 
 
 def main(argv):
@@ -232,12 +254,13 @@ def main(argv):
     require(not upgrade or not (args.admin or args.manual or args.auto_domain), "升级沿用面板设置，请勿传入首次安装选项")
     require(not args.manual or len(args.manual)<=2, "--manual 需要端口和可选外部地址")
     os.umask(0o077)
-    target = Path(args.dir or ask_dir(upgrade)).expanduser()
+    target = Path(args.dir or (DEFAULT if args.check and not upgrade else ask_dir(upgrade))).expanduser()
     require(not target.is_symlink() and not any(ord(c)<32 for c in str(target)), "请指定实际安装目录，不能使用软链接或控制字符")
     folder = target.resolve()
     print("目标目录",folder,flush=True)
     if upgrade:
-        local, autostart = inspect(folder)
+        local, service = inspect(folder)
+        autostart = bool(service)
         print("本地版本",local,flush=True)
     elif not args.check:
         require(not folder.exists() or (folder.is_dir() and not any(folder.iterdir())),
@@ -247,6 +270,8 @@ def main(argv):
     print("正在查询 GitHub 最新正式版…",flush=True)
     tag,name,url,size,digest = latest()
     print(f"GitHub 最新正式版 {tag}，附件 {name}",flush=True)
+    if args.check:
+        print(f"GitHub 声明的 SHA-256 为 {digest}（仅检查发布信息，未下载发行包）")
     if upgrade:
         if version(local) >= version(tag):
             print("已是最新版本，跳过升级。" if version(local)==version(tag) else "本地版本更高，跳过降级。")
@@ -259,7 +284,7 @@ def main(argv):
         download(url,size,digest,archive)
         root = unpack(archive,Path(work)/"unpacked",tag)
         if upgrade:
-            require(inspect(folder)==(local,autostart), "下载期间本地版本或服务已变更，请重新检查")
+            require(inspect(folder)==(local,service), "下载期间本地版本或服务已变更，请重新检查")
         command = ["bash",str(root/("scripts/upgrade.sh" if upgrade else "install.sh")),"--dir",str(folder)]
         if args.no_autostart or (upgrade and not autostart):
             command.append("--no-autostart")

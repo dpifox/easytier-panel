@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0,str(Path(__file__).resolve().with_name("ws.zip")))
-VERSION = "1.0.7"
+VERSION = "1.1.0"
 INSTALL_URL = SERVER_URL = os.environ.get("ET_PANEL_URL", "").rstrip("/")
 PAIRING_CODE = os.environ.get("ET_PANEL_PAIRING_CODE", "")
 STATE_DIR = Path(os.environ.get("ET_AGENT_STATE_DIR", "/opt/easytier-agent/state"))
@@ -1454,6 +1454,32 @@ def remove_network_link(proc: subprocess.Popen | None, payload: dict) -> tuple[s
         raise NetworkLinkError(f"Network interconnect removal failed: {exc}",rolled_back=rolled_back) from exc
 
 
+def read_portal(payload):
+    """Read the local CLI on demand, returning at most one requested secret."""
+    iid=payload['instance_id']
+    path=next((p for p in config_files() if p.stem==iid),None)
+    if not path or int(payload['expires'])<time.time():
+        raise RuntimeError('Portal request expired or instance missing')
+    config=tomllib.loads(path.read_text())
+    if not config.get('vpn_portal_config'):
+        raise RuntimeError('VPN Portal disabled')
+    name=payload.get('client','')
+    result=subprocess.run([str(resolve_binary(CLI_BIN,'easytier-cli')),'-p',RPC_PORTAL,
+        '-n',str(config.get('instance_name') or iid),'-o','json','vpn-portal'],
+        capture_output=True,text=True,timeout=6)
+    if result.returncode:
+        raise RuntimeError('VPN Portal unavailable')
+    info=json.loads(result.stdout)
+    if not isinstance(info,dict):
+        raise RuntimeError('Unexpected VPN Portal response')
+    if 'clients' in info:
+        clients=info['clients'] or []
+        states={x['name']:x.get('state',0) for x in clients}
+        client=next((x for x in clients if x.get('name')==name),{}) if name else {}
+        return dict(states=states,config=client.get('client_config',''),ip=client.get('virtual_ip'))
+    return dict(connected=info.get('connected_clients') or [],config=info.get('client_config','') if name else '')
+
+
 def execute_command(proc: subprocess.Popen | None, command: dict) -> tuple[subprocess.Popen | None, dict]:
     kind = command.get("command_type")
     payload = command.get("payload") or {}
@@ -1466,6 +1492,8 @@ def execute_command(proc: subprocess.Popen | None, command: dict) -> tuple[subpr
         raise RuntimeError("Instance is detached or the traffic quota has been reached")
     if os.name=="nt" and kind in ("apply_network_link","remove_network_link"):
         raise RuntimeError("仅 Linux 支持网关互通")
+    if kind == "portal_read":
+        return proc,read_portal(payload)
     if kind == "deploy_config":
         deployed = deploy_config(proc,payload)
         manual.unlink(missing_ok=True)

@@ -2,7 +2,7 @@
 import argparse
 import fcntl
 import getpass
-import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "app"))
 from panel_service import PanelService
+from release_payload import check_runtime, copy_bundle
 import access
 import login_security
 
@@ -166,7 +167,7 @@ def launch(folder, service=None):
             service.enable(content)
             require(running(folder), "服务已返回，但未检测到面板运行锁")
         except (OSError,subprocess.CalledProcessError,SystemExit):
-            print(f"面板服务启动失败，请检查 {data/'panel.log'}。可执行 bash start.sh 重试或 bash uninstall.sh 清理。",file=sys.stderr)
+            print(f"面板服务启动失败，请保留数据和备份，检查 {data/'panel.log'}。修复后可执行 bash start.sh 重试。",file=sys.stderr)
             # Do not leave a new, broken service restarting at every boot.
             if registered:
                 service.stop()
@@ -292,17 +293,18 @@ def old_service(folder, kind, instance, removed):
 
 def stage_files(stage, folder, args, domain):
     for name in FILES:
+        if name == "bundle":
+            continue
         src = ROOT/name
         if src.is_dir():
             shutil.copytree(src,stage/name,ignore=shutil.ignore_patterns("__pycache__","*.pyc"))
         else:
             shutil.copy2(src,stage/name)
-    for script in stage.glob("*.sh"):
-        script.chmod(0o755)
-    bundle = stage/"bundle"
-    for item in json.loads((bundle/"catalog.json").read_bytes())["packages"]:
-        with (bundle/(item["sha256"]+".tar.gz")).open("rb") as archive:
-            require(hashlib.file_digest(archive,"sha256").hexdigest()==item["sha256"],"内置节点包校验失败")
+    for base in (stage, stage/"scripts"):
+        for script in base.glob("*.sh"):
+            script.chmod(0o755)
+    version = check_runtime(stage)
+    copy_bundle(ROOT/"bundle", stage/"bundle", version)
     caddy = args.caddy or (ROOT/"caddy" if (ROOT/"caddy").is_file() else None)
     if not caddy and not (folder/"caddy").is_file():
         caddy = shutil.which("caddy")
@@ -321,6 +323,29 @@ def stage_files(stage, folder, args, domain):
         (stage/"caddy").chmod(0o755)
     if domain:
         require(any(os.access(base/"caddy",os.X_OK) for base in (folder, stage)), "Caddy 缺少执行权限")
+    return version
+
+
+def check_health(folder, settings, version):
+    # Probe the native listener directly, even behind Caddy or a system HTTP proxy.
+    port = int(settings["BIND_ADDR"].rsplit(":",1)[1])
+    for attempt in range(3):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            connection.request("GET", "/health")
+            response = connection.getresponse()
+            body = json.loads(response.read(4096))
+            if (response.status==200 and isinstance(body,dict) and body.get("status")=="ok"
+                    and body.get("version")==version and running(folder)):
+                print(f"本机 /health 检查通过，运行版本 v{version}")
+                return
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        finally:
+            connection.close()
+        if attempt < 2:
+            time.sleep(.5)
+    raise SystemExit(f"程序已写入，但未确认本机端口 {port} 正在运行 v{version}。请检查 bash status.sh 和 {folder/'data/panel.log'}，保留备份。")
 
 
 def ask_https():
@@ -397,10 +422,14 @@ def install(folder,args,folder_fd):
         os.fchmod(folder_fd,0o700)
     with tempfile.TemporaryDirectory(dir=folder,prefix=".install-") as work:
         stage = Path(work)
-        stage_files(stage,folder,args,settings["PANEL_DOMAIN"])
+        version = stage_files(stage,folder,args,settings["PANEL_DOMAIN"])
         if fresh:
             setup(stage,old,settings,name,password)
         else:
+            database = folder/"data/data.db"
+            wal = folder/"data/data.db-wal"
+            needed = database.stat().st_size + (wal.stat().st_size if wal.is_file() else 0) + 32*1024**2
+            require(shutil.disk_usage(folder).free >= needed, "数据库备份空间不足，尚未停止面板。请释放空间后重试")
             old_service(folder,kind,instance,args.container_removed)
             (folder/"data/tmp").mkdir(mode=0o700,exist_ok=True)
             subprocess.run([sys.executable,"-I","-B",stage/"scripts/backup-db.py"],env=runtime_env(folder),cwd=folder,check=True)
@@ -437,6 +466,7 @@ def install(folder,args,folder_fd):
                     (previous/part).replace(target)
             raise
     launch(folder,service)
+    check_health(folder,settings,version)
 
 
 def main():

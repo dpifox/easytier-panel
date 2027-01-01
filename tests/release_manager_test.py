@@ -70,6 +70,9 @@ def main(work):
         # Both prompts must appear, without touching the actual default directory.
         result=subprocess.run(["bash",script],input=str(work)+"\n",text=True,capture_output=True)
         assert result.returncode and rm.DEFAULT in result.stdout and str(work) in result.stdout
+        result=subprocess.run(["bash","-s","--","--dir",str(work)],input=script.read_text(),
+                              start_new_session=True,text=True,capture_output=True)
+        assert result.returncode and str(work) in result.stdout and "/dev/tty" not in result.stderr
     for suffix in (".zip",".tar.gz"):
         blob=fixture(suffix)
         info=release(blob,suffix=suffix)
@@ -129,6 +132,8 @@ def main(work):
     def current(value):
         (folder/"VERSION").write_text("EasyTier Control Center "+value+"\n")
     with response(release(blob),blob),patch.object(rm,"download") as download:
+        with patch.object(rm,"ask_dir",side_effect=AssertionError("unexpected prompt")):
+            rm.main(["install","--check"])
         for value in ("v1.0.10","v1.1.0"):
             current(value)
             rm.main(args)
@@ -148,6 +153,17 @@ def main(work):
         rejects(lambda:rm.main(args))
         run.assert_not_called()
     assert rm.installed_version(folder)=="v1.0.9"
+    with patch.object(rm,"fetch",side_effect=AssertionError("unexpected network access")):
+        marker=folder/".etcc"
+        data=json.loads(marker.read_text())
+        marker.write_text(json.dumps(dict(data, service="other.service")))
+        rejects(lambda:rm.main(args))
+        unit="etcc-panel-"+"b"*24+".service"
+        marker.write_text(json.dumps(dict(data,service=unit)))
+        assert rm.inspect(folder)==("v1.0.9",unit)
+        (folder/"data/data.db").unlink()
+        (folder/"data/data.db").symlink_to(work/"keep")
+        rejects(lambda:rm.main(args))
 
 
 if __name__=="__main__":

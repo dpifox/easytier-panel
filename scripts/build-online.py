@@ -20,8 +20,14 @@ fi
 script_source="${BASH_SOURCE[0]:-}"
 run_online() {
   # When Bash itself reads the script from a pipe, keep prompts on the terminal.
-  if [[ -z "$script_source" && ! -t 0 && -r /dev/tty && "${1:-}" != "--help" ]]; then
-    exec </dev/tty || { echo '请先下载脚本，再从终端运行。' >&2; exit 1; }
+  if [[ -z "$script_source" && ! -t 0 ]]; then
+    # /dev/tty can exist even when there is no controlling terminal (SSH/CI).
+    # Never consume the script stream as answers or a password.
+    if { : </dev/tty; } 2>/dev/null; then
+      exec </dev/tty
+    else
+      exec </dev/null
+    fi
   fi
   exec "$python" -I -B /dev/fd/3 @ACTION@ "$@" 3<<'ETCC_RELEASE_PY'
 '''
