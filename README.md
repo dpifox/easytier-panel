@@ -4,7 +4,7 @@
 
 [安装面板](#安装面板) · [升级面板](#升级面板) · [v1.1.0 新功能与兼容说明](docs/UPGRADE-v1.1.0.md) · [完整手册](docs/MANUAL.md) · [更新记录](CHANGELOG.md)
 
-![easytier-panel 面板截图](https://cdn.nodeimage.com/i/XG4FFmZPIK1iTum5J6YsMHGXFg8DG3vg.webp)
+![easytier-panel 面板截图](https://cdn.nodeimage.com/i/O1AJQSaEmuNErrhYQ2upbE148bhSeXs7.webp)
 
 ## 主要功能
 
