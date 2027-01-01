@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as tmp:
         iid=req('/api/networks/'+net+'/instances',dict(machine_id=mid))['id']
         text=req('/api/instances/'+iid+'/config')['toml']
         script(ROOT/'scripts/upgrade.sh','--dir',folder,'--no-autostart')
-        assert req('/health')['version']=='1.1.0'
+        assert req('/health')['version']=='1.1.1'
         token=req('/api/auth/login',dict(username='admin',password=password))['token']
         assert req('/api/machines')[0]['id']==mid and req('/api/networks')[0]['id']==net
         assert req('/api/instances/'+iid+'/config')['toml']==text

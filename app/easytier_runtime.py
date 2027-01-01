@@ -252,14 +252,22 @@ class RuntimePackages:
                 return 0
             data = self._read_state()
             keep = {sha for targets in data["active"].values() for sha in targets.values()}
-            expired = [sha for sha,row in data["entries"].items() if DIGEST.fullmatch(sha) and
-                       sha not in keep and time.time()-row.get("retired_at",time.time())>3600]
-            if expired:
-                for sha in expired:
-                    del data["entries"][sha]
-                write_json(self.state_path,data)
+            now = time.time()
+            expired = []
+            changed = False
+            for sha, row in data["entries"].items():
+                if not DIGEST.fullmatch(sha) or sha in keep:
+                    continue
+                if "retired_at" not in row:
+                    row["retired_at"] = now
+                    changed = True
+                elif now - row["retired_at"] > 3600:
+                    expired.append(sha)
+            if expired or changed:
                 for sha in expired:
                     (self.directory/(sha+".tar.gz")).unlink(missing_ok=True)
+                    del data["entries"][sha]
+                write_json(self.state_path,data)
             return len(expired)
 
     def configure(self, enabled: bool, channel: str) -> None:
@@ -350,6 +358,7 @@ class RuntimePackages:
                     os.replace(package, self.directory / (sha + ".tar.gz"))
                 write_json(self.state_path, data)
                 for file in self.directory.glob("*.tar.gz"):
-                    if file.name.removesuffix(".tar.gz") not in data["entries"]:
+                    sha = file.name.removesuffix(".tar.gz")
+                    if DIGEST.fullmatch(sha) and sha not in data["entries"] and sha not in keep:
                         file.unlink(missing_ok=True)
         return tag

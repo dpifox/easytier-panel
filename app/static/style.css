@@ -323,3 +323,10 @@ dialog.wide td{white-space:normal;overflow-wrap:anywhere;max-width:270px}
  nav a{font-size:10px;padding-inline:1px}
  .acl-rule,.template-item,.portal-row{padding:12px}
 }
+#cfLoginWidget,#cfSetupWidget{min-height:66px;margin:8px auto;max-width:100%}
+#cfMessage,#cfSetupMessage{overflow-wrap:anywhere}
+#cloudOptions{border-top:1px solid var(--line);margin-top:16px;padding-top:8px}
+#clearCloud{margin-top:12px}
+#challenge:not([hidden]){display:grid;gap:8px}
+#challenge .row{flex-wrap:wrap;gap:6px}
+#challenge .row img{max-width:100%;height:auto}

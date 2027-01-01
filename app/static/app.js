@@ -53,7 +53,7 @@ function renderPackages() {
   const upload = canUpload ? `<details class="package-upload">
     <summary>上传自定义 Agent 包</summary>
     <form id="packageForm" class="form-grid">
-      <div class="field"><label for="packageVersion">包版本（与 manifest.json 一致）</label><input id="packageVersion" name="version" value="1.1.0" required></div>
+      <div class="field"><label for="packageVersion">包版本（与 manifest.json 一致）</label><input id="packageVersion" name="version" value="1.1.1" required></div>
       <div class="field"><label for="packageArch">目标架构</label><select id="packageArch" name="target">
         ${Object.entries(architectureNames).map(([target, label]) => `<option value="${target}">${label}</option>`).join('')}
       </select></div>
@@ -245,9 +245,8 @@ function sourceText(r){
  return r.has_forwarded?'直连地址不在可信代理列表，已忽略转发头。':'当前为直接连接。';
 }
 async function previewSource(form,add){
- const v=Object.fromEntries(new FormData(form)),out=$('#sourceResult');
+ const v={allow_ips:form.elements.allow_ips.value,trusted_proxies:form.elements.trusted_proxies.value},out=$('#sourceResult');
  const revision=form.revision;
- for(const k of ['captcha_after','ban_after','window_minutes','ban_minutes'])v[k]=Number(v[k]);
  out.textContent='正在检测…';
  let r;
  try{r=await send('system/security/preview',v)}
@@ -266,15 +265,162 @@ async function previewSource(form,add){
  }
  out.textContent='待保存规则 · 来源 '+r.client_ip+' · '+(r.allowed?'可保存，当前请求会放行。':'无法保存。'+r.reason+'。')+sourceText(r);
 }
+let turnstileLoading;
+function turnstileAPI(){
+ if(window.turnstile?.render)return Promise.resolve(window.turnstile);
+ if(turnstileLoading)return turnstileLoading;
+ turnstileLoading=new Promise((resolve,reject)=>{
+   const script=document.createElement('script');
+   const fail=()=>{
+     clearTimeout(timer);script.remove();turnstileLoading=null;
+     reject(Error('无法加载 Cloudflare 验证，请检查网络后重试'));
+   };
+   const timer=setTimeout(fail,15000);
+   script.src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+   script.async=true;
+   script.onerror=fail;
+   script.onload=()=>{
+     if(!window.turnstile?.ready)return fail();
+     window.turnstile.ready(()=>{clearTimeout(timer);resolve(window.turnstile)});
+   };
+   document.head.append(script);
+ });
+ return turnstileLoading;
+}
+function removeWidget(box){
+ if(!box)return;
+ box.challengeRun=null;
+ if(box.widgetId!=null){
+   try{window.turnstile?.remove(box.widgetId)}catch{}
+   box.widgetId=null;
+ }
+}
+async function mountWidget(box,key,action,update){
+ removeWidget(box);
+ const run=box.challengeRun={};
+ const active=()=>box.isConnected&&box.challengeRun===run;
+ update('','正在加载 Cloudflare 验证…');
+ try{
+   const api=await turnstileAPI();
+   if(!active())return;
+   update('','请完成下方验证');
+   const expired=()=>{if(active())update('','验证已过期，请重新验证')};
+   box.widgetId=api.render(box,{
+     sitekey:key,action,theme:dark()?'dark':'light',language:'zh-cn',
+     size:box.clientWidth<310?'compact':'flexible','response-field':false,
+     'refresh-expired':'manual',retry:'never',
+     callback:token=>{if(active())update(token,'已通过浏览器验证')},
+     'expired-callback':expired,'timeout-callback':expired,
+     'error-callback':()=>{if(active())update('','Cloudflare 验证失败，请检查域名和网络后重试');return true}
+   });
+ }catch(error){
+   if(active())update('','Cloudflare 加载失败，请检查网络、Site Key 和登录域名后重试');
+ }
+}
+function setupChallenge(siteKey){
+ return new Promise(resolve=>{
+   showModal('验证 Cloudflare 配置',`<p>完成验证后将核对密钥和域名，通过后保存。取消或验证失败会保留原设置。</p>
+     <p role="status" id="cfSetupMessage"></p><div id="cfSetupWidget"></div>
+     <div class="form-actions"><button class="btn secondary" type="button" data-action="close">取消</button>
+     <button class="btn" id="cfRetry" type="button">重新验证</button></div>`);
+   const d=$('dialog[open]'),box=$('#cfSetupWidget',d);
+   let result='';
+   d.onclose=()=>{removeWidget(box);d.remove();resolve(result)};
+   const start=()=>mountWidget(box,siteKey,'panel_setup',(token,msg)=>{
+     $('#cfSetupMessage',d).textContent=msg;
+     if(token&&d.open){result=token;d.close()}
+   });
+   $('#cfRetry',d).onclick=start;
+   start();
+ });
+}
+function captchaOptions(c){
+ const cloud=c.captcha_provider==='turnstile',off=c.captcha_mode==='off';
+ const configured=state.security.turnstile_configured;
+ const providers=[['local','本地图形验证码'],['turnstile','Cloudflare Turnstile']];
+ return `<section class="panel">${panelHead('登录验证','适用于所有新登录。关闭验证码不会关闭临时封禁和来源限制。')}
+ <div class="form-grid">
+ ${select('captcha_mode','验证策略',[['auto','按失败次数触发（默认）'],['always','强制验证 · 每次登录'],['off','关闭验证码']],c.captcha_mode)}
+ <div id="providerBlock" ${off?'hidden':''}>${select('captcha_provider','验证方式',providers,c.captcha_provider)}</div>
+ <div id="thresholdBlock" ${c.captcha_mode!=='auto'?'hidden':''}>${field('captcha_after','失败几次后要求验证',c.captcha_after,'type="number" min="1" max="49" step="1" required')}</div>
+ </div>
+ <p class="hint" id="captchaPolicyInfo">${esc(captchaHint(c.captcha_mode,c.captcha_provider))}</p>
+ <div id="cloudOptions" ${cloud&&!off?'':'hidden'}>
+ <p>Cloudflare Turnstile · ${configured?'已配置':'未配置'}</p>
+ ${owner()?`<div class="form-grid">
+ ${field('turnstile_site_key','站点密钥（Site Key）',c.turnstile_site_key,'autocomplete="off" spellcheck="false" maxlength="256"')}
+ ${field('turnstile_secret','私密密钥（Secret Key）','','type="password" maxlength="256" autocomplete="new-password" placeholder="'+(configured?'留空保留已保存的密钥':'仅用于服务端验证')+'"')}
+ ${field('turnstile_hostname','登录域名',c.turnstile_hostname||location.hostname||'','autocomplete="off" spellcheck="false" maxlength="253" placeholder="panel.example.com"')}
+ </div>`:`<p>${configured?'使用 Owner 配置的登录域名 '+esc(c.turnstile_hostname):'请先由 Owner 完成站点密钥配置。'}</p>`}
+ <p class="hint">请通过授权域名访问本页。启用或修改验证配置时，先完成一次验证，再由服务器核对密钥和域名。服务不可用时会暂停需要验证的登录。</p>
+ </div>
+ ${owner()&&configured?`<label class="check-item" id="clearCloud" ${cloud&&!off?'hidden':''}><input type="checkbox" name="clear_turnstile">清除已保存的 Turnstile 密钥和域名</label>`:''}
+ </section>`;
+}
+function captchaHint(mode,provider){
+ if(mode==='off')return '当前只校验账号和密码，错误仍会计入封禁次数。';
+ return (mode==='always'?'首次登录也必须完成验证。':'达到设定次数后，下次登录需要验证。')+
+   (provider==='local'?'五位数字，2 分钟有效，提交后失效。':'验证通过后请及时登录，令牌仅可使用一次。');
+}
+function updateCaptchaOptions(form){
+ const mode=form.elements.captcha_mode.value,provider=form.elements.captcha_provider.value;
+ const active=mode!=='off'&&provider==='turnstile';
+ $('#providerBlock',form).hidden=mode==='off';
+ $('#thresholdBlock',form).hidden=mode!=='auto';
+ form.elements.captcha_after.disabled=mode!=='auto';
+ $('#captchaPolicyInfo',form).textContent=captchaHint(mode,provider);
+ $('#cloudOptions',form).hidden=!active;
+ const clear=$('#clearCloud',form);
+ if(clear){clear.hidden=active;if(active)form.elements.clear_turnstile.checked=false}
+}
+async function saveSecurity(f,v){
+ const c=state.security.settings,cloud=v.captcha_provider==='turnstile'&&v.captcha_mode!=='off';
+ v.captcha_after=v.captcha_mode==='auto'?Number(v.captcha_after):c.captcha_after;
+ if(owner()){
+    for(const k of ['ban_after','window_minutes','ban_minutes'])v[k]=Number(v[k]);
+    if((v.allow_ips.trim()!==c.allow_ips.split(',').join('\n')||v.trusted_proxies.trim()!==c.trusted_proxies.split(',').join('\n'))&&
+       !confirm('来源限制将立即对所有管理会话生效。确认当前出口 IP 和代理设置正确？'))return false;
+    if(!cloud){
+      for(const k of ['turnstile_site_key','turnstile_secret','turnstile_hostname'])delete v[k];
+      if(v.clear_turnstile){
+        if(!confirm('确认清除已保存的 Turnstile 密钥和域名？'))return false;
+        v.clear_turnstile=true;
+      }
+    }else{
+      v.turnstile_site_key=v.turnstile_site_key.trim();
+      v.turnstile_hostname=v.turnstile_hostname.trim().toLowerCase();
+      v.turnstile_secret=v.turnstile_secret.trim();
+      if(!v.turnstile_site_key||(!v.turnstile_secret&&!state.security.turnstile_configured)||!v.turnstile_hostname)
+        throw Error('请填写 Site Key、Secret Key 和登录域名');
+    }
+ }
+ if(v.captcha_mode==='auto'&&v.captcha_after>=(v.ban_after??c.ban_after))throw Error('封禁次数必须大于验证码触发次数');
+ if(v.captcha_mode==='off'&&c.captcha_mode!=='off'&&!confirm('确认关闭所有用户的登录验证码？临时封禁和来源限制仍然生效。'))return false;
+ if(cloud){
+   const siteKey=v.turnstile_site_key||c.turnstile_site_key,host=v.turnstile_hostname||c.turnstile_hostname;
+   if(!owner()&&!state.security.turnstile_configured)throw Error('请先联系 Owner 配置 Cloudflare Turnstile');
+   if(c.captcha_provider!=='turnstile'||v.captcha_mode!==c.captcha_mode||v.turnstile_secret||siteKey!==c.turnstile_site_key||host!==c.turnstile_hostname){
+     if(host!==location.hostname.toLowerCase())throw Error('请使用所填写的登录域名打开面板并验证');
+     if(owner())f.elements.turnstile_secret.value='';
+     v.turnstile_token=await setupChallenge(siteKey);
+     if(!v.turnstile_token||!f.isConnected)return false;
+   }
+ }
+ await send('system/security',v,'PUT');
+ return true;
+}
+
 function securityPage(){
  const {settings:c,client_ip,peer_ip,blocked}=state.security;
  const limit=(k,t,min,max)=>field(k,t,c[k],`type="number" min="${min}" max="${max}" step="1" required`);
  const ips=(k,t,hint)=>`<label class="field">${t}<textarea name="${k}" rows="3" maxlength="4096" spellcheck="false" placeholder="${hint}">${esc(c[k].split(',').join('\n'))}</textarea></label>`;
- return '<form id="securityForm"><section class="panel">'+
+ const start='<form id="securityForm">'+captchaOptions(c);
+ if(!owner())return start+'<section class="panel"><p>当前累计失败 '+c.ban_after+' 次后封禁。封禁、密钥和管理来源限制由 Owner 管理。</p>'+formEnd('保存登录验证设置')+'</section></form>';
+ return start+'<section class="panel">'+
  panelHead('登录失败保护','按来源 IP 累计，登录成功后清零。共用出口 IP 的用户共用次数。')+
- '<div class="form-grid">'+limit('captcha_after','失败几次后要求验证码',1,49)+limit('ban_after','累计失败几次立即封禁',2,50)+
+ '<div class="form-grid">'+limit('ban_after','累计失败几次立即封禁',2,50)+
  limit('window_minutes','统计最近多少分钟',1,1440)+limit('ban_minutes','封禁时长（分钟）',1,10080)+'</div>'+
- '<p>验证码为 5 位数字，2 分钟内有效。提交后失效，缺填或输错也计一次失败。封禁只限制新登录。</p></section>'+
+ '<p>密码或验证码错误计为一次失败。验证服务故障不计入失败。封禁只限制新登录。</p></section>'+
  '<section class="panel">'+panelHead('管理入口来源限制',c.allow_ips?'管理 IP 白名单已启用':'白名单为空，当前未限制管理来源')+
  `<div class="source-pair"><div>白名单核对的客户端 IP<strong>${esc(client_ip)}</strong></div><div>直接连接面板的地址<strong>${esc(peer_ip)}</strong></div></div>
  <p>${sourceText(state.security)}</p>
@@ -615,8 +761,22 @@ function showChallenge(f,data){
  const box=$('#challenge',f),message=$('#authMessage',f),submit=$('button[type=submit]',f);
  clearTimeout(f.timer);
  f.blocked=false;
+ removeWidget($('#cfLoginWidget',f));
+ f.cloudToken='';
  const c=data.captcha;
+ f.cloud=c?.provider==='turnstile';
+ f.waitCloud=!!f.cloud;
  box.hidden=!c;
+ if(f.cloud){
+   box.innerHTML='<div id="cfLoginWidget"></div><div class="row"><small role="status" id="cfMessage"></small>'+btn('captcha','重新验证','','secondary small')+'</div>';
+   message.textContent=data.error||'';
+   mountWidget($('#cfLoginWidget',box),c.site_key,c.action,(token,msg)=>{
+     f.cloudToken=token;f.waitCloud=!token;
+     $('#cfMessage',box).textContent=msg;
+     submit.disabled=!!(f.waitCloud||f.blocked||f.loading||f.dataset.sending);
+   });
+   return;
+ }
  box.innerHTML=c?`<div class="row"><img alt="五位数字验证码" width="168" height="52" src="${esc(c.image)}">${btn('captcha','换一张','','secondary small')}</div>
    <input type="hidden" name="captcha_id" value="${esc(c.id)}">
    ${field('captcha','图形验证码（2 分钟有效）','','inputmode="numeric" pattern="[0-9]{5}" maxlength="5" autocomplete="off" required')}`:'';
@@ -641,8 +801,16 @@ async function loadChallenge(f,refresh=false){
  const submit=$('button[type=submit]',f);
  submit.disabled=true;
  try{showChallenge(f,await api('/api/auth/challenge'+(refresh?'?refresh=1':'')))}
- catch(error){showChallenge(f,error.data||{error:error.message})}
- finally{f.loading=false;submit.disabled=!!f.blocked}
+ catch(error){
+   showChallenge(f,error.data||{error:error.message});
+   if(!f.blocked&&!error.data?.captcha){
+     f.waitCloud=true;
+     const box=$('#challenge',f);
+     box.hidden=false;
+     box.innerHTML=btn('captcha','重新获取登录验证','','secondary small');
+   }
+ }
+ finally{f.loading=false;submit.disabled=!!(f.blocked||f.waitCloud)}
 }
 function showModal(title,body){
   closeModal();
@@ -906,24 +1074,38 @@ function instancePage(n,i,tab){
 }
 const storageSections=[
  ['清理计划',{interval_minutes:'执行间隔（分钟）',database_mb:'数据库上限（MiB）',cleanup_percent:'提前清理阈值（%）'}],
- ['采样与历史记录',{traffic_days:'流量保留天数',traffic_rows:'流量最大条数',audit_days:'审计保留天数',audit_rows:'审计最大条数',command_days:'已完成命令保留天数',command_rows:'已完成命令最大条数',revisions:'每个实例的配置版本数'}],
- ['安装包、节点日志与备份',{log_mb:'节点 Core 日志清理阈值（MiB，0 关闭）',upload_mb:'上传包上限（MiB）',package_keep:'每种架构保留包数',managed_mb:'GitHub 缓存上限（MiB）',backup_keep:'备份保留份数',backup_mb:'备份总量（MiB，0 不限）'}]
+ ['采样与连接质量',{traffic_days:'流量保留天数',traffic_rows:'流量最大条数',quality_hours:'直连率趋势保留时长（小时）',peer_days:'对端快照保留天数（0 不按天删除）'}],
+ ['历史记录',{audit_days:'审计保留天数',audit_rows:'审计最大条数',command_days:'已完成命令保留天数',command_rows:'已完成命令最大条数',revisions:'每个实例的配置版本数（含当前）'}],
+ ['安装包与日志',{upload_mb:'上传包上限（MiB）',package_keep:'每种架构保留包数',managed_mb:'GitHub 缓存上限（MiB）',panel_log_mb:'面板单份日志轮换阈值（MiB）',log_mb:'节点 Core 日志清理阈值（MiB，0 关闭）'}],
+ ['备份',{backup_keep:'备份保留份数',backup_mb:'备份总量（MiB，0 不限）'}]
 ];
 function storagePage(){
- const s=state.storage,c=s.settings;
- const bar=(t,used,max)=>`<div class="item"><div class="row"><b>${t}</b><span>${fmt(used)} / ${max?fmt(max):'不限'}</span></div>${max?`<progress value="${Math.min(used,max)}" max="${max}"></progress>`:''}</div>`;
- return `<div class="split"><section class="panel">${panelHead('空间使用',`磁盘可用 ${fmt(s.database_volume_free_bytes)} · 内置包 ${fmt(s.bundle_bytes)}`)}
- ${bar('数据库有效页',s.used_bytes,s.database_limit_bytes)}<small>数据库文件 ${fmt(s.database_bytes)} · WAL ${fmt(s.wal_bytes)}</small>
+ const s=state.storage,c=s.settings,r=s.last||{},counts=s.row_counts||{};
+ const bar=(t,used,max)=>`<div class="item"><div class="row"><b>${t}</b><span class="${max&&used>max?'hot':''}">${fmt(used)} / ${max?fmt(max):'不限'}</span></div>${max?`<progress value="${Math.min(used,max)}" max="${max}"></progress>`:''}</div>`;
+ const names=[['流量采样','traffic_samples','traffic'],['直连率采样','link_history','quality'],['对端快照','peer_snapshots','peers'],['历史及当前配置','configs','configs'],['已完成命令','commands','command'],['审计记录','audit_events','audit']];
+ const last=r.time?date(r.time)+(r.trigger==='manual'?' · 手动':r.trigger==='auto'?' · 自动':''):'尚未执行';
+ const pct=s.database_limit_bytes?100*s.used_bytes/s.database_limit_bytes:0;
+ return `<div class="split"><section class="panel">${panelHead('空间使用',`磁盘可用 ${fmt(s.database_volume_free_bytes)} · 内置包 ${fmt(s.bundle_bytes)}`,btn('refresh','刷新','','secondary small'))}
+ ${bar('数据库有效页 · '+pct.toFixed(1)+'%',s.used_bytes,s.database_limit_bytes)}
+ <small>数据库文件 ${fmt(s.database_bytes)} · 可复用 ${fmt(s.reusable_bytes)} · WAL ${fmt(s.wal_bytes)}</small>
  ${bar('上传包',s.package_bytes,s.package_limit_bytes)+bar('GitHub 缓存',s.managed_bytes,c.managed_mb*1048576)+bar(`备份 · ${s.backup_count} 份`,s.backup_bytes,s.backup_limit_bytes)}
- <p class="hint">SQLite 清理后空闲页可复用。保留各架构最新包、活动版本和最新备份，空间可能高于目标。</p>
- <p class="hint">本地备份含网络密钥，未加密。目录权限为 0700，备份文件为 0600。导出或异地保存前请先加密。</p></section>
- <section class="panel">${panelHead(c.auto?'已启用自动清理':'自动清理已关闭',s.last.time?'上次执行 '+date(s.last.time):'尚未执行')}
- <p class="hint">达到阈值时依次清理旧采样、已完成命令和审计记录。累计流量和当前配置保留。</p>
- ${s.last.pressure?'<p class="hot">清理后空间仍然偏满，请调高上限或减少保留版本。</p>':''}
+ <small>最近备份 ${s.latest_backup?date(s.latest_backup):'暂无'}${s.native?' · 每天 '+String(s.backup_hour).padStart(2,'0')+':00（服务器时间）':''}</small>
+ ${s.native?`<p>面板日志 ${fmt(s.panel_log_bytes)} · 单份超过 ${c.panel_log_mb} MiB 时轮换，保留上一份。</p>`:''}
+ <p class="hint">SQLite 清理后空闲页可复用，文件不一定立即缩小。保留各架构最新上传包、活动版本和最新备份，空间可能高于目标。</p>
+ <p class="hint">本地备份含网络密钥，未加密。目录权限为 0700，文件为 0600，异地保存前请先加密。</p></section>
+ <section class="panel">${panelHead(c.auto?'已启用自动清理':'自动清理已关闭','上次执行 · '+last)}
+ ${table(['数据类型','当前条数','上次清理'],names.map(([name,k,t])=>[name,counts[k]??'—',r.by_type?r.by_type[t]||0:'—']))}
+ <p>排队或执行中的命令 ${counts.active_commands??0} 条。保留当前配置、累计用量、配额和互通恢复数据。</p>
+ ${r.time?`<p>上次清理 ${r.rows} 条记录、${r.packages} 个安装包、${r.backups} 份备份。${r.by_type?'其中过期登录记录 '+(r.by_type.login||0)+' 条，托管包 '+r.managed+' 个。':''}</p>`:''}
+ <p>${c.auto?'每 '+c.interval_minutes+' 分钟清理。达到 '+c.cleanup_percent+'% 时提前清理旧采样、已完成命令和审计记录。':'手动清理仍按已保存的保留策略执行。请注意备份和历史记录增长。'}</p>
+ ${pct>=c.cleanup_percent?'<p class="hot">数据库已达到提前清理阈值，请检查上限和保留策略。</p>':''}
  ${owner()?btn('cleanup','立即清理'):''}</section></div>
- <section class="panel">${panelHead('保留策略','数值保存后生效。关闭自动清理后仍限制写入容量，备份任务继续运行。')}
+ <section class="panel">${panelHead('保留策略','关闭自动清理时，容量限制、面板日志轮换、定时备份和登录保护的过期处理仍然生效。')}
  <form id="storageForm"><fieldset ${owner()?'':'disabled'}><label class="check-item"><input type="checkbox" name="auto" ${c.auto?'checked':''}>自动清理</label>
- ${storageSections.map(([title,fields],i)=>`<details ${i?'':'open'}><summary>${title}</summary><div class="form-grid">${Object.entries(fields).map(([k,t])=>field(k,t,c[k],`type="number" required min="${s.bounds[k][1]}" max="${s.bounds[k][2]}"`)).join('')}</div></details>`).join('')}
+ ${storageSections.map(([title,fields],i)=>`<details ${i?'':'open'}><summary>${title}</summary><div class="form-grid">${Object.entries(fields).map(([k,t])=>{const [,lo,hi]=s.bounds[k];return field(k,t,c[k],`type="number" required min="${lo}" max="${hi}" step="1" title="允许范围 ${lo}–${hi}"`)}).join('')}</div>
+ ${i===1?'<p>趋势按 5 分钟采样，显示所选时长。节点重新上报时会替换对端快照。</p>':''}
+ ${i===3?'<p>节点 Core 日志在自动清理开启且阈值大于 0 时，由 Agent 在心跳后检查。面板日志轮换独立运行。</p>':''}
+ ${i===4&&owner()?'<p>备份时刻可在 '+link('settings/access','访问与域名 →')+' 中修改。</p>':''}</details>`).join('')}
  ${owner()?formEnd('保存策略'):''}</fieldset></form></section>`;
 }
 function communicationPage(){
@@ -948,12 +1130,12 @@ function retireDialog(id,remove){
    remove?'确认删除':'确认远程卸载',id);
 }
 function settingsPage(tab){
- const opts=[...(admin()?[['communication','nodes','连接方式、指令轮询、心跳和流量上报']]:[]),['access','settings','域名、反向代理、端口、登录有效期与备份时间'],['security','settings','图形验证码、临时封禁与管理 IP 白名单'],['account','users','个人资料与登录密码'],['users','users','团队成员与访问权限'],['packages','packages','Agent、Core、CLI 与更新通道'],['storage','storage','容量、备份与保留策略'],['labels','labels','Logo、品牌、导航与按钮文字']];
- if(!tab)return head(label('settings'),panelVersion())+`<section class="panel menu">${opts.filter(([k])=>!['access','labels','security'].includes(k)||owner()).map(([k,g,d])=>`<a href="#settings/${k}"><i>${icon(g)}</i><div><h2>${L(k)}</h2><small>${d}</small></div>${icon('arrow')}</a>`).join('')}</section>`;
+ const opts=[...(admin()?[['communication','nodes','连接方式、指令轮询、心跳和流量上报']]:[]),['access','settings','域名、反向代理、端口、登录有效期与备份时间'],['security','settings','验证策略、图形验证码与 Cloudflare Turnstile'],['account','users','个人资料与登录密码'],['users','users','团队成员与访问权限'],['packages','packages','Agent、Core、CLI 与更新通道'],['storage','storage','容量、备份与保留策略'],['labels','labels','Logo、品牌、导航与按钮文字']];
+ if(!tab)return head(label('settings'),panelVersion())+`<section class="panel menu">${opts.filter(([k])=>k==='security'?admin():!['access','labels'].includes(k)||owner()).map(([k,g,d])=>`<a href="#settings/${k}"><i>${icon(g)}</i><div><h2>${L(k)}</h2><small>${d}</small></div>${icon('arrow')}</a>`).join('')}</section>`;
  let body='';
  if(tab==='communication'&&admin())body=communicationPage();
  else if(tab==='access'&&owner())body=accessPage();
- else if(tab==='security'&&owner())body=securityPage();
+ else if(tab==='security'&&admin())body=securityPage();
  else if(tab==='labels'&&owner()){
    body=`<form id="labelsForm"><section class="panel">
     ${panelHead('界面 Logo','用于左上角、登录页和浏览器标签页。支持 PNG、JPEG、WebP，最大 5 MiB。图片将等比缩放至 256 × 256。')}
@@ -1012,7 +1194,7 @@ async function reload(silent=false){
  if(section==='settings'){
    if(id==='communication'&&admin())requests.communication='/api/system/communication';
    if(id==='access'&&owner())requests.access='/api/system/access';
-   if(id==='security'&&owner())requests.security='/api/system/security';
+   if(id==='security'&&admin())requests.security='/api/system/security';
    if(id==='users')requests.users='/api/users';
    if(id==='storage')requests.storage='/api/system/storage';
    if(id==='labels')requests.labels='/api/system/labels';
@@ -1054,7 +1236,7 @@ function schedule(){
 function logout(){
  seq++;clearTimeout(poll);closeModal();dirty=false;
  localStorage.removeItem('etcc_token');
- Object.assign(state,{me:null,token:'',control:null,quality:null,setup:false,runtime:null,packages:[],usage:[],instances:[],machines:[],networks:[]});
+ Object.assign(state,{me:null,token:'',security:null,control:null,quality:null,setup:false,runtime:null,packages:[],usage:[],instances:[],machines:[],networks:[]});
  history.replaceState(null,'',location.pathname);authView();
 }
 function handleError(err){
@@ -1152,7 +1334,7 @@ document.addEventListener('input',e=>{
    dirty=true;
    if(e.target.form?.id==='securityForm'){
      const f=e.target.form;f.revision=(f.revision||0)+1;
-     $('#sourceResult').textContent='规则已修改，请重新检测。';
+     if($('#sourceResult'))$('#sourceResult').textContent='规则已修改，请重新检测。';
    }
    const editor=$('#configText');
    if(editor)editor.revision=(editor.revision||0)+1;
@@ -1166,6 +1348,7 @@ document.addEventListener('change',e=>{
     const row=e.target.closest('.entry'),custom=e.target.value==='raw';
     $('.port',row).hidden=custom;$('.addr',row).placeholder=custom?'完整 URI':'IP 或域名';
  }
+ if(e.target.form?.id==='securityForm'&&['captcha_mode','captcha_provider'].includes(e.target.name))updateCaptchaOptions(e.target.form);
  if(e.target.name==='mode')accessMode();
  if(e.target.name==='allocation')e.target.form.elements.virtual_ipv4.readOnly=e.target.value==='auto';
  if(e.target.name==='network_b_id')updatePairs();
@@ -1314,16 +1497,23 @@ document.addEventListener('click',async e=>{
 });
 
 
+document.addEventListener('invalid',e=>{const group=e.target.closest?.('#storageForm details');if(group)group.open=true},true);
 document.addEventListener('submit',async e=>{
  e.preventDefault();
  const f=e.target,fd=new FormData(f),v=Object.fromEntries(fd),id=f.dataset.item,submit=e.submitter;
- if(f.dataset.sending||f.blocked||f.loading)return;
+ if(f.dataset.sending||f.blocked||f.loading||f.waitCloud)return;
  f.dataset.sending='1';if(submit)submit.disabled=true;
  try{
    switch(f.id){
      case 'authForm':{
+       if(f.cloud){
+         if(!f.cloudToken){$('#authMessage',f).textContent='请先完成 Cloudflare 验证';return}
+         v.turnstile_token=f.cloudToken;
+       }
        const r=await send(state.setup?'bootstrap':'auth/login',v);
+       removeWidget($('#cfLoginWidget',f));
        state.token=r.token;localStorage.setItem('etcc_token',r.token);
+       if(window.turnstile){location.reload();return}
        state.me=await api('/api/me');state.setup=false;await reload();return;
      }
      case 'nodeForm':{
@@ -1344,12 +1534,8 @@ document.addEventListener('submit',async e=>{
        toast(uninstall?'卸载已排队，等待节点回执':'主控记录已删除');return;
      }
      case 'securityForm':{
-       for(const k of ['captcha_after','ban_after','window_minutes','ban_minutes'])v[k]=Number(v[k]);
-       if(v.captcha_after>=v.ban_after)throw Error('封禁次数必须大于验证码触发次数');
-       if((v.allow_ips.trim()!==state.security.settings.allow_ips.split(',').join('\n')||
-          v.trusted_proxies.trim()!==state.security.settings.trusted_proxies.split(',').join('\n'))&&
-          !confirm('来源限制将立即对所有管理会话生效。确认当前出口 IP 和代理设置正确？'))return;
-       await send('system/security',v,'PUT');break;
+       if(!await saveSecurity(f,v))return;
+       break;
      }
      case 'accessForm':{
        if(v.domain&&state.access.domain&&v.domain!==state.access.domain&&!v.old_domain){
@@ -1412,7 +1598,8 @@ document.addEventListener('submit',async e=>{
      case 'passwordForm':await send('me/password',v);logout();toast('密码已修改，请重新登录');return;
      case 'userForm':await send('users',v);break;
      case 'storageForm':{
-       const settings=Object.fromEntries(Object.keys(state.storage.settings).map(k=>[k,k==='auto'?fd.has(k):Number(v[k])]));
+       const settings={auto:fd.has('auto')};
+       for(const k of Object.keys(state.storage.bounds))if(fd.has(k))settings[k]=Number(v[k]);
        if(settings.auto&&!confirm('自动清理会按新策略移除超出保留范围的数据。确认保存？'))return;
        await send('system/storage',settings,'PUT');break;
      }
@@ -1424,11 +1611,12 @@ document.addEventListener('submit',async e=>{
    }else{dirty=false;await reload()}
    toast('已保存');
  }catch(error){
-   if(f.id==='authForm'&&!state.setup&&error.data){
-     showChallenge(f,error.data);
+   if(f.id==='authForm'&&!state.setup){
+     if(!error.data&&f.cloud){f.cloudToken='';f.waitCloud=true;$('#authMessage',f).textContent='登录请求中断，请重新验证';return}
+     showChallenge(f,error.data||{error:error.message});
      if(!f.blocked)(f.elements.captcha||f.elements.password).select();
    }else handleError(error);
- }finally{delete f.dataset.sending;if(submit)submit.disabled=!!f.blocked}
+ }finally{delete f.dataset.sending;if(submit)submit.disabled=!!(f.blocked||f.waitCloud)}
 });
 (async()=>{
  try{

@@ -59,6 +59,39 @@ const {state,authView,reload,defaults}=context.ui;
   assert.match(message.textContent,/封禁/);
   context.ui.showChallenge(form,{});
   assert(!form.blocked && captchaBox.hidden && !message.textContent);
+  // Run the production widget lifecycle with local callbacks, no third-party script.
+  const widget={isConnected:true,clientWidth:340},notice={};
+  let options,removed=0;
+  form.dataset={};
+  const originalFormQuery=form.querySelector;
+  form.querySelector=s=>s==='#cfLoginWidget'?widget:originalFormQuery(s);
+  captchaBox.querySelector=s=>({'#cfLoginWidget':widget,'#cfMessage':notice})[s];
+  context.window.turnstile={
+    render(box,opts){assert.equal(box,widget);options=opts;return 'widget-1'},
+    remove(id){assert.equal(id,'widget-1');removed++}
+  };
+  const cloud={captcha:{provider:'turnstile',site_key:'site-example',action:'panel_login'}};
+  context.ui.showChallenge(form,cloud);
+  assert(submit.disabled && form.waitCloud);
+  await new Promise(setImmediate);
+  assert.equal(options.action,'panel_login');
+  assert.equal(options.sitekey,'site-example');
+  options.callback('first');
+  assert(!submit.disabled && form.cloudToken==='first');
+  options['expired-callback']();
+  assert(submit.disabled&&!form.cloudToken);
+  const stale=options.callback;
+  context.ui.showChallenge(form,cloud);
+  await new Promise(setImmediate);
+  stale('stale');
+  assert(!form.cloudToken && removed===1);
+  options['error-callback']();
+  assert(submit.disabled&&!form.cloudToken);
+  context.ui.showChallenge(form,{});
+  assert.equal(removed,2);
+  assert(captchaBox.hidden&&!form.waitCloud);
+  delete context.window.turnstile;
+  console.log('TURNSTILE WIDGET CALLBACKS, EXPIRY, ERRORS AND RETRY PASSED');
   async function check(hash,needle){
     context.location.hash='#'+hash;
     await reload();
@@ -78,6 +111,8 @@ const {state,authView,reload,defaults}=context.ui;
     assert.equal(stack.length,0,hash);
   }
   await check('home','流量排行');
+  assert.match(app.innerHTML,/href="#quality"[^>]*>更多 →/);
+  assert(!app.innerHTML.includes('排名与筛选 →'));
   const version=(await (await fetch(process.env.TEST_BASE+'/health')).json()).version;
   assert.equal(version,fs.readFileSync(__dirname+'/../VERSION','utf8').split('\n')[0].trim().split(/\s+/).at(-1).slice(1));
   assert(app.innerHTML.includes('主控版本 v'+version));
@@ -151,6 +186,17 @@ const {state,authView,reload,defaults}=context.ui;
     ])await check(hash,needle);
     state.labels={brand:'A < B',nodes:'设备管理'};
   }
+  await check('settings/storage','peer_days');
+  for(const key of Object.keys(state.storage.settings)){
+    assert.equal(app.innerHTML.split('name="'+key+'"').length,2,key+' missing or duplicated');
+  }
+  await check('settings/security','强制验证');
+  assert.match(app.innerHTML,/name="turnstile_secret" value="" type="password"/);
+  assert.match(app.innerHTML,/Cloudflare Turnstile/);
+  assert.match(app.innerHTML,/关闭验证码/);
+  state.me.role='admin';
+  await check('settings/security','captcha_mode');
+  assert(!app.innerHTML.includes('name="turnstile_secret"')&&!app.innerHTML.includes('name="allow_ips"'));
   state.me.role='viewer';
   await check('settings','个人账户');
   assert(!app.innerHTML.includes('settings/security'));

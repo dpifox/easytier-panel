@@ -393,7 +393,9 @@ def options(args, old):
     if settings["PANEL_DOMAIN"]:
         require(any(login_security.address("127.0.0.1") in n for n in security.proxies),
                 "内置 HTTPS 需要将 127.0.0.1 设为可信代理")
-    settings.update(security.env)
+    # Do not rewrite a legacy config simply to add omitted defaults.
+    optional = {login_security.KEYS[n] for n in login_security.OPTIONS} | {login_security.SECRET}
+    settings.update({k:v for k,v in security.env.items() if not old or k in old or k not in optional})
     return settings,name,password
 
 

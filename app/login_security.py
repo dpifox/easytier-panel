@@ -1,6 +1,9 @@
 """Owner-configured access controls and a single-process, durable login throttle."""
 import base64
 import ipaddress
+import hashlib
+import http.client
+import urllib.parse
 import json
 import math
 import re
@@ -18,7 +21,12 @@ LIMITS = {  # default, minimum, maximum
     "ban_minutes": (15, 1, 10080),
 }
 LISTS = {"trusted_proxies": "127.0.0.1,::1", "allow_ips": ""}
-KEYS = {k: "LOGIN_" + k.upper() for k in (*LIMITS, *LISTS)}
+OPTIONS = {"captcha_mode": "auto", "captcha_provider": "local",
+           "turnstile_site_key": "", "turnstile_hostname": ""}
+KEYS = {k: "LOGIN_" + k.upper() for k in (*LIMITS, *LISTS, *OPTIONS)}
+SECRET = "LOGIN_TURNSTILE_SECRET"
+ADMIN_FIELDS = {"captcha_mode", "captcha_provider", "captcha_after"}
+ADMIN_READ_ONLY = {"turnstile_site_key", "turnstile_hostname", "ban_after"}
 
 
 def networks(raw, proxies=False):
@@ -47,24 +55,69 @@ class Settings:
     @classmethod
     def load(cls, cfg):
         values = {k: int(cfg.get(KEYS[k], default)) for k, (default, _, _) in LIMITS.items()}
-        values.update({k: cfg.get(KEYS[k], default) for k, default in LISTS.items()})
-        return cls(values)
+        values.update({k: cfg.get(KEYS[k], default) for k, default in {**LISTS, **OPTIONS}.items()})
+        return cls(values, cfg.get(SECRET, ""))
 
-    def __init__(self, data):
+    @classmethod
+    def update(cls, current, body, owner):
+        # Old clients send the original six fields. Omitted challenge settings must survive.
+        data = dict(body)
+        if not owner:
+            for key in data.keys() - ADMIN_FIELDS:
+                if key not in ADMIN_READ_ONLY or data.pop(key) != current.values[key]:
+                    raise PermissionError("仅 Owner 可更改封禁、来源限制和验证密钥")
+        secret = data.pop("turnstile_secret", "")
+        clear = data.pop("clear_turnstile", False)
+        if not isinstance(secret, str) or type(clear) is not bool:
+            raise ValueError("验证密钥设置格式错误")
+        if clear:
+            if secret:
+                raise ValueError("清除密钥时不能同时输入新密钥")
+            data.update(turnstile_site_key="", turnstile_hostname="")
+        return cls({**current.values, **data}, "" if clear else secret or current.secret)
+
+    def __init__(self, data, secret=""):
+        data = {**OPTIONS, **data}
         if data.keys() != KEYS.keys():
             raise ValueError("登录安全设置字段不完整或含有未知字段")
         self.values = dict(data)
         for key, (_, low, high) in LIMITS.items():
             if type(data[key]) is not int or not low <= data[key] <= high:
                 raise ValueError(f"{key} 必须是 {low}–{high} 范围内的整数")
-        if data["captcha_after"] >= data["ban_after"]:
+        if data["captcha_mode"] not in ("auto","always","off") or data["captcha_provider"] not in ("local","turnstile"):
+            raise ValueError("请选择有效的验证策略与验证方式")
+        if data["captcha_mode"]=="auto" and data["captcha_after"] >= data["ban_after"]:
             raise ValueError("封禁次数必须大于验证码触发次数")
+        site = data["turnstile_site_key"]
+        host = data["turnstile_hostname"]
+        if not isinstance(site,str) or not isinstance(host,str) or not isinstance(secret,str):
+            raise ValueError("Turnstile 配置格式错误")
+        if site and site == secret:
+            raise ValueError("Site Key 和 Secret Key 不能相同")
+        for key in (site,secret):
+            if key and (not re.fullmatch(r"[a-zA-Z0-9_-]{10,256}",key) or re.match(r"[123]x0{10}",key)):
+                raise ValueError("请填写有效的 Turnstile 正式密钥，不接受测试密钥或空白字符")
+        host = host.strip().lower().rstrip(".")
+        if host and (len(host)>253 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
+                                           for part in host.split("."))):
+            raise ValueError("请填写登录域名，不含协议、路径、端口或通配符")
+        self.values["turnstile_hostname"] = host
+        self.secret = secret
+        self.cloudflare = data["captcha_mode"]!="off" and data["captcha_provider"]=="turnstile"
+        if self.cloudflare and not (site and secret and host):
+            raise ValueError("启用 Cloudflare Turnstile 需要 Site Key、Secret Key 和登录域名，请由 Owner 配置")
         self.proxies = networks(data["trusted_proxies"], True)
         self.allowed = networks(data["allow_ips"])
         for key, nets in (("trusted_proxies", self.proxies), ("allow_ips", self.allowed)):
             self.values[key] = ",".join(str(n.network_address) if n.prefixlen == n.max_prefixlen
                                         else str(n) for n in nets)
         self.env = {KEYS[k]: str(v) for k, v in self.values.items()}
+
+        self.env[SECRET] = self.secret
+
+    def needs_test(self, old):
+        return self.cloudflare and (not old.cloudflare or self.secret!=old.secret or
+            any(self.values[k]!=old.values[k] for k in ("turnstile_site_key","turnstile_hostname","captcha_mode")))
 
     def identify(self, peer, headers):
         ip = address(peer)
@@ -149,12 +202,75 @@ def png(answer):
     return "data:image/png;base64," + base64.b64encode(image).decode()
 
 
+class VerificationUnavailable(Exception):
+    """Infrastructure or key errors must not consume the user's failure budget."""
+
+
+def siteverify(secret, token, ip):
+    # Fixed HTTPS endpoint. Never follow redirects, accept custom URLs, or log the request.
+    client = http.client.HTTPSConnection("challenges.cloudflare.com", timeout=5)
+    try:
+        params = urllib.parse.urlencode(dict(secret=secret, response=token, remoteip=ip))
+        client.request("POST", "/turnstile/v0/siteverify", params,
+                       {"Content-Type":"application/x-www-form-urlencoded"})
+        response = client.getresponse()
+        raw = response.read(16385)
+        if response.status != 200 or len(raw)>16384:
+            raise VerificationUnavailable
+        result = json.loads(raw)
+        if not isinstance(result,dict) or type(result.get("success")) is not bool:
+            raise VerificationUnavailable
+        return result
+    except (OSError, ValueError, http.client.HTTPException, RecursionError):
+        raise VerificationUnavailable from None
+    finally:
+        client.close()
+
+
 class Guard:
     def __init__(self):
         self.locks = [threading.Lock() for _ in range(128)]
         self.slots = threading.BoundedSemaphore(4)
         self.images = OrderedDict()
         self.image_lock = threading.Lock()
+        self.cloud_slots = threading.BoundedSemaphore(8)
+        self.spent = OrderedDict()
+        self.cloud_lock = threading.Lock()
+
+    def verify_cloud(self, cfg, secret, token, ip, action):
+        if not isinstance(token,str) or not 0<len(token)<=2048 or not token.isascii() or not token.isprintable():
+            return False
+        digest = hashlib.sha256(token.encode()).digest()
+        if not self.cloud_slots.acquire(blocking=False):
+            raise VerificationUnavailable
+        try:
+            with self.cloud_lock:
+                now = time.monotonic()
+                while self.spent and next(iter(self.spent.values()))<=now-310:
+                    self.spent.popitem(last=False)
+                if digest in self.spent:
+                    return False
+                if len(self.spent)>=32768:
+                    raise VerificationUnavailable
+                self.spent[digest] = now
+            result = {}
+            try:
+                result = siteverify(secret, token, ip)
+                if not result["success"]:
+                    errors = result.get("error-codes")
+                    if isinstance(errors,list) and errors and all(code in ("invalid-input-response","timeout-or-duplicate","missing-input-response") for code in errors):
+                        return False
+                    raise VerificationUnavailable
+                host = result.get("hostname")
+                if not isinstance(host,str) or host.lower().rstrip(".")!=cfg["turnstile_hostname"] or result.get("action")!=action:
+                    return False
+                return True
+            finally:
+                if not result.get("success"):
+                    with self.cloud_lock:
+                        self.spent.pop(digest,None)
+        finally:
+            self.cloud_slots.release()
 
     def challenge(self, ip, refresh=False):
         now = time.monotonic()
@@ -182,7 +298,7 @@ class Guard:
     def lock_for(self, ip):
         return self.locks[hash(ip) % len(self.locks)]
 
-    def attempt(self, con, ip, cfg, body, authenticate, refresh=False):
+    def attempt(self, con, ip, cfg, body, authenticate, refresh=False, *, secret=""):
         # Serialize only for a given source, without holding SQLite during scrypt.
         with self.lock_for(ip):
             now = time.time()
@@ -190,13 +306,29 @@ class Guard:
             if row and row[1] > now:
                 return self.blocked(math.ceil(row[1]-now))
             failures = [t for t in json.loads(row[0]) if t > now-60*cfg["window_minutes"]] if row else []
-            required = len(failures) >= cfg["captcha_after"]
+            def required():
+                return cfg["captcha_mode"]=="always" or (cfg["captcha_mode"]=="auto" and len(failures)>=cfg["captcha_after"])
+            cloud = cfg["captcha_provider"]=="turnstile"
+            def challenge():
+                if not required():
+                    return None
+                if cloud:
+                    return {"provider":"turnstile","site_key":cfg["turnstile_site_key"],"action":"panel_login"}
+                return self.challenge(ip,refresh)
             if body is None:
-                return 200, {"captcha": self.challenge(ip, refresh) if required else None}
-            valid = not required or self.consume(ip, body)
+                return 200, {"captcha":challenge()}
+            valid = True
+            if required():
+                if cloud:
+                    try:
+                        valid = self.verify_cloud(cfg, secret, body.get("turnstile_token"), ip, "panel_login")
+                    except VerificationUnavailable:
+                        return 503, {"error":"Cloudflare 验证服务暂不可用，请稍后重试或联系管理员。此次不计入登录失败。","captcha":challenge()}
+                else:
+                    valid = self.consume(ip,body)
             if valid:
                 if not self.slots.acquire(blocking=False):
-                    return 503, {"error": "登录繁忙，请稍后重试", "captcha": self.challenge(ip) if required else None}
+                    return 503, {"error": "登录繁忙，请稍后重试", "captcha":challenge()}
                 try:
                     token = authenticate()
                 finally:
@@ -222,8 +354,8 @@ class Guard:
             result = {"error": "用户名或密码错误" if valid else "验证码错误或已过期，请重新输入"}
             if len(failures) == cfg["ban_after"] - 1:
                 result["error"] += "。再次失败将临时封禁此 IP"
-            if len(failures) >= cfg["captcha_after"]:
-                result["captcha"] = self.challenge(ip)
+            if required():
+                result["captcha"] = challenge()
             return 401, result
 
     @staticmethod

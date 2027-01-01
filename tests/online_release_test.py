@@ -1,4 +1,4 @@
-"""Run with a v1.0.7 source directory and a locally built release directory.
+"""Run with a previous release source directory and a locally built release directory.
 
 Only replace the fetch function in temporary copies. Exercise both Bash wrappers,
 CLI parsing, real archive verification, native installation, SQLite and HTTP.
@@ -40,6 +40,7 @@ def release(out, tag, ext):
 
 def exercise(old, out, directory, ext):
     tag = (ROOT/"VERSION").read_text().splitlines()[0].split()[-1]
+    previous = (old/"VERSION").read_text().splitlines()[0].split()[-1].removeprefix("v")
     good = release(out, tag, ext)
     meta = directory/"release.json"
     meta.write_text(json.dumps(good))
@@ -90,14 +91,18 @@ def exercise(old, out, directory, ext):
             return (folder/"data/panel.lock").read_text()
         try:
             run(old/"install.sh","--dir",folder,manual,"--manual",port,base,stdin=password+"\n")
-            assert api("/health")["version"]=="1.0.7"
+            assert api("/health")["version"]==previous
             login = dict(username="admin",password=password)
             token = api("/api/auth/login",login)["token"]
             api("/api/system/labels",dict(brand="Test brand"),"PUT")
+            policy = api("/api/system/security")["settings"]
+            policy.update(captcha_after=4,ban_after=10,window_minutes=30)
+            api("/api/system/security",policy,"PUT")
+            api("/api/system/storage",dict(backup_keep=4,audit_days=45),"PUT")
             network = api("/api/networks",dict(name="Office",network_name="office",cidr="10.41.0.0/24"))["id"]
             machine = api("/api/machines",dict(name="Old node"))["id"]
             code = api("/api/machines/"+machine+"/install-link",{})["install_url"].split("token=")[1]
-            agent = api("/agent/v1/pair",dict(pairing_code=code,agent_version="1.0.7"))["agent_token"]
+            agent = api("/agent/v1/pair",dict(pairing_code=code,agent_version=previous))["agent_token"]
             iid = api("/api/networks/"+network+"/instances",dict(machine_id=machine))["id"]
             path = "/api/instances/"+iid+"/config"
             toml = api(path)["toml"]
@@ -108,13 +113,18 @@ def exercise(old, out, directory, ext):
             bad["assets"][0]["digest"]="sha256:"+"0"*64
             meta.write_text(json.dumps(bad))
             assert "SHA-256" in run(upgrade,"--dir",folder,ok=False)
-            assert pid()==old_pid and api("/health")["version"]=="1.0.7"
+            assert pid()==old_pid and api("/health")["version"]==previous
             meta.write_text(json.dumps(good))
             script = upgrade if launcher=="new" else folder/"upgrade-online.sh"
             assert "/health" in run(script,stdin=f"{folder}\n")
             assert pid()!=old_pid and api("/health")["version"]==tag[1:]
+            security = api("/api/system/security")["settings"]
+            storage = api("/api/system/storage")["settings"]
+            assert all(security[k]==v for k,v in policy.items())
+            assert security["captcha_mode"]=="auto" and security["captcha_provider"]=="local"
+            assert (storage["backup_keep"],storage["audit_days"],storage["quality_hours"],storage["peer_days"])==(4,45,24,0)
             assert api("/api/me")["role"]=="owner"  # Original session is still valid.
-            assert api("/agent/v1/heartbeat",dict(agent_version="1.0.7"),agent=agent)["status"]=="ok"
+            assert api("/agent/v1/heartbeat",dict(agent_version=previous),agent=agent)["status"]=="ok"
             assert api("/api/auth/login",login)["token"]
             assert api("/api/setup-status")["labels"]["brand"]=="Test brand"
             assert api("/api/machines")[0]["id"]==machine and api("/api/networks")[0]["id"]==network
@@ -132,7 +142,14 @@ def exercise(old, out, directory, ext):
                     assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
                     assert not db.execute("PRAGMA foreign_key_check").fetchall()
                 db.close()
-            print(f"{ext} {launcher}: v1.0.7 -> {tag} PASSED (HTTP, session, paired agent, settings, config, IP, SQLite, backup, bad digest, same version)")
+            api("/api/system/security",dict(captcha_mode="always"),"PUT")
+            run(folder/"stop.sh")
+            run(folder/"start.sh")
+            assert api("/api/auth/challenge")["captcha"]["image"].startswith("data:image/png;")
+            api("/api/system/security",dict(captcha_mode="off"),"PUT")
+            assert api("/api/auth/challenge")["captcha"] is None
+            assert api("/api/auth/login",login)["token"]
+            print(f"{ext} {launcher}: v{previous} -> {tag} PASSED (HTTP, session, paired agent, settings, config, IP, SQLite, backup, bad digest, same version)")
         finally:
             if (folder/"stop.sh").exists():
                 run(folder/"stop.sh")

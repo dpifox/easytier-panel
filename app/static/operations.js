@@ -64,7 +64,7 @@ function healthHome(){
  const slow=h.pairs.filter(p=>p.latency!=null).sort(slower('latency')).slice(0,5);
  const updates=state.machines.filter(outdated).length;
  return `<div class="health-grid">
- <section class="panel">${panelHead('连接质量','按网络去重 · 仅统计有新鲜数据的受管节点',link('quality','排名与筛选 →'))}
+ <section class="panel">${panelHead('连接质量','按网络去重 · 仅统计有新鲜数据的受管节点',link('quality','更多 →'))}
  <a class="rate-panel" href="#quality"><div><small>P2P 直连率</small><strong>${r.value}</strong></div><div><b>${r.desc}</b><small>${r.disabled} 条涉及禁用 P2P 的配置</small></div></a>
  <div class="row"><b>高延迟前五</b><small>按较慢方向排序</small></div>
  ${slow.map((p,j)=>`<a class="issue" href="#${instanceURL(h.nodes[p.a])}/traffic"><span>${j+1}</span><div><b>${esc(h.nodes[p.a].name)} ↔ ${esc(h.nodes[p.b].name)}</b><small>${esc(network(p.network)?.name)} · ${esc(modeText(p))}</small></div><b class="${p.latency>=latencyLimit()?'hot':''}">${delayText(p.latency)}</b></a>`).join('')||'<p class="hint">等待两个在线成员上报连接。</p>'}
@@ -74,6 +74,7 @@ function healthHome(){
  </section></div>`;
 }
 function trendChart(networkId){
+ const hours=health().history_hours||24,steps=hours*12,width=864/steps;
  const series=new Map();
  for(const x of health().history){
    if(networkId&&x.network_id!==networkId)continue;
@@ -82,11 +83,11 @@ function trendChart(networkId){
  }
  const now=Math.floor(Date.now()/300000)*300;
  let bars='';
- for(let i=287;i>=0;i--){
+ for(let i=steps-1;i>=0;i--){
    const when=now-i*300,x=series.get(when),v=x?.total?x.direct/x.total*100:null;
-   bars+=`<rect x="${(287-i)*3}" y="${v==null?99:99-v*.98}" width="2.8" height="${v==null?1:1+v*.98}" fill="${v==null?'var(--line)':'var(--green)'}"><title>${date(when*1000)} · ${v==null?'无样本':v.toFixed(1)+'%'}</title></rect>`;
+   bars+=`<rect x="${(steps-1-i)*width}" y="${v==null?99:99-v*.98}" width="${width-.2}" height="${v==null?1:1+v*.98}" fill="${v==null?'var(--line)':'var(--green)'}"><title>${date(when*1000)} · ${v==null?'无样本':v.toFixed(1)+'%'}</title></rect>`;
  }
- return `<svg class="quality-chart" role="img" aria-label="过去 24 小时直连率" viewBox="0 0 864 100" preserveAspectRatio="none">${bars}</svg><div class="row muted"><small>24 小时前</small><small>每 5 分钟 · 空白表示无样本</small><small>现在</small></div>`;
+ return `<svg class="quality-chart" role="img" aria-label="过去 ${hours} 小时直连率" viewBox="0 0 864 100" preserveAspectRatio="none">${bars}</svg><div class="row muted"><small>${hours} 小时前</small><small>每 5 分钟 · 空白表示无样本</small><small>现在</small></div>`;
 }
 function qualityPage(nid,flag){
  const f=qualityFilter;
@@ -345,7 +346,7 @@ function portalEditor(n,i){
  ${field('endpoint','客户端访问入口',v.endpoint,'placeholder="vpn.example.com:11013"')}
  ${v.modern?'':field('cidr','客户端独立网段',v.cidr||'10.240.0.0/24')}
  </div>
- <p class="hint">入口允许稍后填写，导出前请设置手机可访问的域名或 IP 及 UDP 端口。状态读取和导出需要在线的 v1.1.0 Agent。</p>
+ <p class="hint">入口允许稍后填写，导出前请设置手机可访问的域名或 IP 及 UDP 端口。状态读取和导出需要在线的 v1.1.0 或更高版本 Agent。</p>
  <div class="row"><h3>客户端</h3><div class="actions">${btn('op-status','刷新连接状态')+btn('op-client','添加客户端','','soft','plus')}</div></div>
  <p id="portalStatus" role="status"></p><div id="vpnList">${v.clients.map(c=>portalRow(c,true)).join('')}</div>
  ${btn('op-vpn','预览配置影响','','')}`;

@@ -69,7 +69,7 @@ def encode_logo(data):
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 NATIVE = os.getenv("ET_NATIVE")=="1"
 STOP = threading.Event()
 ROOT = Path(__file__).resolve().parent
@@ -536,7 +536,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
 
     def log_message(self, fmt: str, *args: Any) -> None:
         message = fmt % args
@@ -827,8 +827,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if path == "/api/system/storage/cleanup" and method == "POST":
                     team = self.require_team_role(con,user_id,("owner",))
                     with policy.CLEAN_LOCK:
-                        result = policy.prune(con,PACKAGE_DIR,BACKUP_DIR,policy.settings(con))
-                        result["packages"] += RUNTIME.prune()
+                        result = policy.prune(con,PACKAGE_DIR,BACKUP_DIR,policy.settings(con),RUNTIME)
                     with con:
                         audit(con,team,user_id,"cleanup","storage",None,result)
                     self.send_json(200,result); return
@@ -942,11 +941,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             valid = password_verify(password, user["password_hash"] if user else DUMMY_PASSWORD)
             if valid and user and not user["disabled"]:
                 return issue_token(user["id"], user["token_version"])
-        self.send_json(*LOGIN_GUARD.attempt(con, self.client_ip, self.security.values, body, authenticate))
+        if SECURITY is not self.security:
+            raise ApiError(409, "登录规则已更改，请刷新登录页")
+        status, result = LOGIN_GUARD.attempt(con, self.client_ip, self.security.values, body,
+                                             authenticate, secret=self.security.secret)
+        if status == 200 and SECURITY is not self.security:
+            raise ApiError(409, "登录规则已更改，请刷新登录页")
+        self.send_json(status, result)
 
     def api_security(self, con, user_id, path, method):
         global SECURITY
-        team = self.require_team_role(con, user_id, ("owner",))
+        team = self.require_team_role(con, user_id, ("owner","admin"))
+        owner = has_role(con,user_id,team,("owner",))
+        if not owner and path != "/api/system/security":
+            raise ApiError(403, "仅 Owner 可管理来源限制和封禁")
         if path.endswith("/unblock"):
             if method != "POST":
                 raise ApiError(405, "Method not allowed")
@@ -963,12 +971,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if preview and method != "POST":
             raise ApiError(405, "Method not allowed")
         if preview or method == "PUT":
+            before = SECURITY
+            body = self.json_body(16384)
+            proof = body.pop("turnstile_token", None)
             try:
-                settings = login_security.Settings(self.json_body(16384))
+                settings = login_security.Settings.update(before,body,owner)
                 source = settings.identify(self.client_address[0], self.headers)
+            except PermissionError as exc:
+                raise ApiError(403, str(exc))
             except ValueError as exc:
                 raise ApiError(400, str(exc))
+            # Never wait on the external service while holding the configuration lock.
+            if not preview and settings.needs_test(before):
+                try:
+                    if not LOGIN_GUARD.verify_cloud(settings.values,settings.secret,proof,self.client_ip,"panel_setup"):
+                        raise ApiError(400,"尚未保存，请完成 Turnstile 验证并核对站点密钥、登录域名与密钥配对")
+                except login_security.VerificationUnavailable:
+                    raise ApiError(503,"尚未保存，请检查 Cloudflare 密钥及服务器到验证服务的连接")
             with access.lock:
+                if SECURITY is not before:
+                    raise ApiError(409, "安全设置已变更，请刷新后重试")
                 try:
                     if PANEL_DOMAIN and not any(ipaddress.ip_address("127.0.0.1") in n for n in settings.proxies):
                         raise ValueError("内置 HTTPS 需要将 127.0.0.1 设为可信代理")
@@ -986,15 +1008,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.client_ip = source["client_ip"]
                 access.write(access.path, settings.env)
                 SECURITY = settings
+                with LOGIN_GUARD.image_lock:
+                    LOGIN_GUARD.images.clear()
                 with con:
-                    audit(con, team, user_id, "settings", "security", detail={"ip": self.client_ip})
+                    audit(con, team, user_id, "settings", "security", detail={"ip": self.client_ip,
+                          "mode":settings.values["captcha_mode"],"provider":settings.values["captcha_provider"]})
         elif method != "GET":
             raise ApiError(405, "Method not allowed")
-        blocked = con.execute("SELECT ip,blocked_until FROM login_guard WHERE blocked_until>? ORDER BY blocked_until DESC LIMIT 100",
-                              (time.time(),)).fetchall()
         active = SECURITY
-        self.send_json(200, {"settings": active.values, **active.identify(self.client_address[0], self.headers),
-                             "blocked": [dict(row) for row in blocked]})
+        response = {"turnstile_configured":bool(active.secret and active.values["turnstile_site_key"]
+                                                and active.values["turnstile_hostname"])}
+        if owner:
+            blocked = con.execute("SELECT ip,blocked_until FROM login_guard WHERE blocked_until>? ORDER BY blocked_until DESC LIMIT 100",
+                                  (time.time(),)).fetchall()
+            response.update(settings=active.values,blocked=[dict(row) for row in blocked],
+                            **active.identify(self.client_address[0], self.headers))
+        else:
+            visible = login_security.ADMIN_FIELDS | login_security.ADMIN_READ_ONLY
+            response["settings"] = {k:active.values[k] for k in visible}
+        self.send_json(200,response)
 
     def api_networks(self, con: sqlite3.Connection, user_id: str, method: str) -> None:
         team_id = self.require_team_role(con,user_id,ROLES)
@@ -1903,38 +1935,45 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
                             raise ApiError(400,"Core and CLI versions in manifest.json do not match")
             except ApiError: raise
             except Exception as exc: raise ApiError(400,f"安装包不是有效 gzip tar：{exc}")
-            current_bytes = sum(p.stat().st_size for p in PACKAGE_DIR.iterdir() if p.is_file())
-            cfg = policy.settings(con)
-            if current_bytes + len(data) > cfg["upload_mb"]*policy.MIB:
-                raise ApiError(413,"Agent 安装包目录达到空间上限，请先删除旧版本")
-            sha = hashlib.sha256(data).hexdigest()
-            package_id = uid()
-            storage_name = f"{package_id}.tar.gz"
-            path = PACKAGE_DIR / storage_name
-            path.write_bytes(data)
-            try:
-                with con:
-                    con.execute("INSERT INTO agent_packages(id,team_id,version,target,file_name,storage_name,sha256,size_bytes,uploaded_by,created_at,has_core,has_cli,core_version,cli_version,manifest_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(package_id,team_id,version,target,Path(filename).name,storage_name,sha,len(data),user_id,utcnow(),1 if has_core else 0,1 if has_cli else 0,str(manifest.get("core_version") or ""),str(manifest.get("cli_version") or ""),json.dumps(manifest,ensure_ascii=False)))
-                    old = con.execute("SELECT id,storage_name FROM agent_packages WHERE team_id=? AND target=? ORDER BY created_at DESC,rowid DESC LIMIT -1 OFFSET ?",(team_id,target,cfg["package_keep"])).fetchall() if cfg["auto"] else []
-                    for row in old:
-                        con.execute("DELETE FROM agent_packages WHERE id=?",(row["id"],))
-                        try: (PACKAGE_DIR / row["storage_name"]).unlink()
-                        except FileNotFoundError: pass
-                    audit(con,team_id,user_id,"upload","agent_package",package_id,{"target":target,"version":version,"size":len(data)})
-            except Exception:
-                path.unlink(missing_ok=True)
-                raise
+            with policy.CLEAN_LOCK:
+                current_bytes = sum(p.stat().st_size for p in PACKAGE_DIR.glob("*.tar.gz") if p.is_file() and not p.is_symlink())
+                cfg = policy.settings(con)
+                if current_bytes + len(data) > cfg["upload_mb"]*policy.MIB:
+                    raise ApiError(413,"Agent 安装包目录达到空间上限，请先删除旧版本")
+                sha = hashlib.sha256(data).hexdigest()
+                package_id = uid()
+                storage_name = f"{package_id}.tar.gz"
+                path = PACKAGE_DIR / storage_name
+                try:
+                    path.write_bytes(data)
+                    with con:
+                        con.execute("INSERT INTO agent_packages(id,team_id,version,target,file_name,storage_name,sha256,size_bytes,uploaded_by,created_at,has_core,has_cli,core_version,cli_version,manifest_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(package_id,team_id,version,target,Path(filename).name,storage_name,sha,len(data),user_id,utcnow(),1 if has_core else 0,1 if has_cli else 0,str(manifest.get("core_version") or ""),str(manifest.get("cli_version") or ""),json.dumps(manifest,ensure_ascii=False)))
+                        old = con.execute("SELECT id,storage_name FROM agent_packages WHERE team_id=? AND target=? ORDER BY created_at DESC,rowid DESC LIMIT -1 OFFSET ?",(team_id,target,cfg["package_keep"])).fetchall() if cfg["auto"] else []
+                        for row in old:
+                            con.execute("DELETE FROM agent_packages WHERE id=?",(row["id"],))
+                        audit(con,team_id,user_id,"upload","agent_package",package_id,{"target":target,"version":version,"size":len(data)})
+                except Exception:
+                    path.unlink(missing_ok=True)
+                    raise
+                # Remove previous files only after committing their replacement.
+                for row in old:
+                    retired = PACKAGE_DIR / row["storage_name"]
+                    if retired.parent == PACKAGE_DIR:
+                        retired.unlink(missing_ok=True)
             self.send_json(201,{"id":package_id,"sha256":sha,"size_bytes":len(data),"has_core":has_core,"has_cli":has_cli,"core_version":str(manifest.get("core_version") or ""),"cli_version":str(manifest.get("cli_version") or "")}); return
         raise ApiError(405,"Method not allowed")
 
     def api_delete_package(self, con: sqlite3.Connection, user_id: str, package_id: str) -> None:
-        package = con.execute("SELECT * FROM agent_packages WHERE id=?",(package_id,)).fetchone()
-        if not package or not has_role(con,user_id,package["team_id"],("owner","admin")):
-            raise ApiError(404,"Package not found or permission denied")
-        with con:
-            con.execute("DELETE FROM agent_packages WHERE id=?",(package_id,))
-            audit(con,package["team_id"],user_id,"delete","agent_package",package_id)
-        (PACKAGE_DIR/package["storage_name"]).unlink(missing_ok=True)
+        with policy.CLEAN_LOCK:
+            package = con.execute("SELECT * FROM agent_packages WHERE id=?",(package_id,)).fetchone()
+            if not package or not has_role(con,user_id,package["team_id"],("owner","admin")):
+                raise ApiError(404,"Package not found or permission denied")
+            with con:
+                con.execute("DELETE FROM agent_packages WHERE id=?",(package_id,))
+                audit(con,package["team_id"],user_id,"delete","agent_package",package_id)
+            path = PACKAGE_DIR / package["storage_name"]
+            if path.parent == PACKAGE_DIR:
+                path.unlink(missing_ok=True)
         self.send_json(200,{"status":"deleted"})
 
     def upgrade_plan(self, con, team):
@@ -2092,7 +2131,10 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
                 con.execute("BEGIN IMMEDIATE")
                 if kind == "storage":
                     values = {**policy.settings(con), **values}
-                    if values["database_mb"]*policy.MIB < policy.db_used(con)+2*policy.MIB:
+                    current_limit = policy.settings(con)["database_mb"]
+                    if values["database_mb"] < current_limit and values["database_mb"]*policy.MIB < con.execute("PRAGMA page_count").fetchone()[0]*con.execute("PRAGMA page_size").fetchone()[0]:
+                        raise ApiError(409, "SQLite 文件已分配的空间大于所选上限，请保留当前上限或先离线压缩数据库")
+                    if values["database_mb"] != current_limit and values["database_mb"]*policy.MIB < policy.db_used(con)+2*policy.MIB:
                         raise ApiError(409, "数据库上限至少要比已用空间多 2 MiB，请先清理")
                 if change_logo:
                     if png is None:
@@ -2110,17 +2152,40 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
             self.send_json(200, policy.read(con, kind))
             return
         cfg = policy.settings(con)
+        def bytes_used(files):
+            total = 0
+            for file in files:
+                try:
+                    if not file.is_symlink() and file.is_file():
+                        total += file.stat().st_size
+                except FileNotFoundError:
+                    continue  # The cache and the backup task rotate files in the background.
+            return total
         def size(folder):
-            return sum(p.stat().st_size for p in folder.glob("*.tar.gz") if p.is_file())
+            return bytes_used(folder.glob("*.tar.gz"))
+        backups = policy.backups(BACKUP_DIR)
+        logs = [DB_PATH.parent/name for name in ("panel.log","panel.log.1")] if NATIVE else []
+        try:
+            latest = dt.datetime.fromtimestamp(backups[0].stat().st_mtime,dt.timezone.utc).isoformat() if backups else None
+        except FileNotFoundError:
+            latest = None
+        last = policy.read(con,"last_cleanup")
+        row_counts = {table:con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in
+            ("traffic_samples","link_history","peer_snapshots","audit_events","configs")}
+        row_counts["commands"] = con.execute("SELECT COUNT(*) FROM agent_commands WHERE status IN ('failed','succeeded')").fetchone()[0]
+        row_counts["active_commands"] = con.execute("SELECT COUNT(*) FROM agent_commands WHERE status IN ('pending','running')").fetchone()[0]
         self.send_json(200, {
-            "settings":cfg, "bounds":policy.BOUNDS, "last":policy.read(con, "last_cleanup"),
+            "settings":cfg, "bounds":policy.BOUNDS, "last":last,
+            "row_counts":row_counts,"panel_log_bytes":bytes_used(logs),"native":NATIVE,
+            "latest_backup":latest,"backup_hour":int(access.config()["BACKUP_HOUR"]) if NATIVE else None,
+            "reusable_bytes":con.execute("PRAGMA freelist_count").fetchone()[0]*con.execute("PRAGMA page_size").fetchone()[0],
             "database_bytes":DB_PATH.stat().st_size, "used_bytes":policy.db_used(con),
             "database_limit_bytes":cfg["database_mb"]*policy.MIB,
-            "wal_bytes":sum(p.stat().st_size for p in DB_PATH.parent.glob(DB_PATH.name+"-wal") if p.is_file()),
+            "wal_bytes":bytes_used([Path(str(DB_PATH)+"-wal")]),
             "package_bytes":size(PACKAGE_DIR), "package_limit_bytes":cfg["upload_mb"]*policy.MIB,
             "managed_bytes":size(RUNTIME.directory), "bundle_bytes":size(RUNTIME.seed),
-            "backup_bytes":sum(p.stat().st_size for p in policy.backups(BACKUP_DIR)),
-            "backup_limit_bytes":cfg["backup_mb"]*policy.MIB,"backup_count":len(policy.backups(BACKUP_DIR)),
+            "backup_bytes":bytes_used(backups),
+            "backup_limit_bytes":cfg["backup_mb"]*policy.MIB,"backup_count":len(backups),
             "backup_retention_count":cfg["backup_keep"],"database_volume_free_bytes":shutil.disk_usage(DB_PATH.parent).free,
             "package_volume_free_bytes":shutil.disk_usage(PACKAGE_DIR).free,"backup_volume_free_bytes":shutil.disk_usage(BACKUP_DIR).free,
             "traffic_retention_days":cfg["traffic_days"],"traffic_global_max_rows":cfg["traffic_rows"],
@@ -2555,8 +2620,7 @@ def cleanup_storage() -> None:
             last = policy.read(con,"last_cleanup").get("time")
             if cfg["auto"] and (not last or time.time()-dt.datetime.fromisoformat(last).timestamp() >= cfg["interval_minutes"]*60
                                 or policy.db_used(con) >= cfg["database_mb"]*policy.MIB*cfg["cleanup_percent"]/100):
-                policy.prune(con,PACKAGE_DIR,BACKUP_DIR,cfg)
-                RUNTIME.prune()
+                policy.prune(con,PACKAGE_DIR,BACKUP_DIR,cfg,RUNTIME,"auto")
         with con:
             con.execute("DELETE FROM login_guard WHERE expires<=?", (time.time(),))
             expire_lifecycle_commands(con)
@@ -2574,11 +2638,8 @@ def local_services():
     while not STOP.is_set():
         try:
             if NATIVE:
-                log=DB_PATH.parent/"panel.log"
-                if log.is_file() and log.stat().st_size>10*1024*1024:
-                    shutil.copyfile(log,log.with_suffix(".log.1"))
-                    with log.open("wb"):
-                        pass
+                with closing(db_connect()) as db:
+                    policy.rotate_log(DB_PATH.parent, policy.settings(db))
             with access.lock:
                 cfg=access.config()
                 if not STOP.is_set() and cfg["PANEL_DOMAIN"] and not access.status()["https"]:

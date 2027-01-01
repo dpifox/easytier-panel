@@ -2,6 +2,7 @@
 import time
 import tomllib
 import transport
+import policy
 
 def snapshot(db,team,history=True):
     cfg=transport.config(db,team)
@@ -53,10 +54,11 @@ def snapshot(db,team,history=True):
         pairs.append(winner)
     for i in nodes.values(): i['nat']=nat.get(i['id'])
     series=[]
+    hours=policy.settings(db)["quality_hours"] if history else 24
     if history:
         series=[dict(r) for r in db.execute("""SELECT h.* FROM link_history h JOIN networks n ON h.network_id=n.id
-                    WHERE n.team_id=? AND bucket>? ORDER BY bucket""",(team,int(time.time())-86400))]
-    return dict(nodes=nodes,pairs=pairs,history=series)
+                    WHERE n.team_id=? AND bucket>? ORDER BY bucket""",(team,int(time.time())-hours*3600))]
+    return dict(nodes=nodes,pairs=pairs,history=series,history_hours=hours)
 
 def sample(db):
     bucket=int(time.time())//300*300
@@ -68,4 +70,3 @@ def sample(db):
         with db:
             db.executemany('INSERT OR REPLACE INTO link_history VALUES(?,?,?,?)',
                            [(k,bucket,*v) for k,v in counts.items()])
-            db.execute('DELETE FROM link_history WHERE bucket<?',(bucket-86400,))

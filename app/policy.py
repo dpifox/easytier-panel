@@ -4,8 +4,11 @@ import json
 import os
 import re
 import stat
+import tempfile
+import shutil
 from pathlib import Path
 import threading
+import time
 
 MIB = 1024 ** 2
 CLEAN_LOCK = threading.Lock()
@@ -18,6 +21,8 @@ BOUNDS = {
     "audit_days": (180, 1, 3650), "audit_rows": (100000, 100, 1000000),
     "command_days": (30, 1, 3650), "command_rows": (50000, 100, 1000000),
     "revisions": (20, 1, 200),
+    "quality_hours": (24, 1, 24), "peer_days": (0, 0, 3650),
+    "panel_log_mb": (10, 1, 256),
     "upload_mb": (int(os.getenv("AGENT_PACKAGES_MAX_TOTAL_MB", "1024")), 100, 8192),
     "package_keep": (int(os.getenv("AGENT_PACKAGE_RETAIN_PER_TARGET", "2")), 1, 20),
     "managed_mb": (512, 100, 8192), "log_mb":(0,0,4096),
@@ -196,9 +201,26 @@ def secure_backups(folder):
         os.close(fd)
 
 
+def rotate_log(folder, cfg):
+    """Retain one private copy. Keep the active file descriptor used by the service."""
+    log = folder / "panel.log"
+    if log.is_symlink() or not log.is_file() or log.stat().st_size <= cfg["panel_log_mb"]*MIB:
+        return
+    private_file(log)
+    with log.open("r+b") as current, tempfile.NamedTemporaryFile(dir=folder,delete=False) as previous:
+        staged = Path(previous.name)
+        try:
+            shutil.copyfileobj(current, previous)
+            previous.flush()
+            os.replace(staged,folder / "panel.log.1")
+            current.truncate(0)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
 def backups(folder):
     return sorted((p for p in folder.glob("data-*.db") if re.fullmatch(r"data-\d{8}-\d{6}(-\d{6})?\.db", p.name)
-                   and p.is_file() and not p.is_symlink()), reverse=True)
+                   and p.is_file() and not p.is_symlink()), key=lambda p: p.stem, reverse=True)
 
 
 def prune_backups(folder, cfg):
@@ -214,22 +236,35 @@ def prune_backups(folder, cfg):
     return len(items)-count
 
 
-def prune(con, folder, backup_dir, cfg):
+def prune(con, folder, backup_dir, cfg, runtime=None, trigger="manual"):
+    """Clean disposable history only. Keep current config, live work, counters and ACLs."""
+    counts = {}
+    now = dt.datetime.now(dt.timezone.utc)
     removed = []
     with con:
         con.execute("BEGIN IMMEDIATE")
-        before = con.total_changes
+        def delete(key, sql, params=()):
+            n = con.execute(sql, params).rowcount
+            counts[key] = counts.get(key,0)+n
+            return n
+        delete("quality","DELETE FROM link_history WHERE bucket<=?",(int(now.timestamp())-cfg["quality_hours"]*3600,))
+        if cfg["peer_days"]:
+            delete("peers","DELETE FROM peer_snapshots WHERE observed_at<?",
+                   ((now-dt.timedelta(days=cfg["peer_days"])).isoformat(timespec="seconds"),))
+        delete("login","DELETE FROM login_guard WHERE expires<=?",(time.time(),))
         for table, column, key, cond in (
                 ("traffic_samples", "sampled_at", "traffic", "1"),
                 ("audit_events", "created_at", "audit", "1"),
                 ("agent_commands", "completed_at", "command", "status IN ('failed','succeeded')")):
-            con.execute(f"DELETE FROM {table} WHERE {cond} AND {column} < ?",
-                        ((dt.datetime.now(dt.timezone.utc)-dt.timedelta(days=cfg[key+"_days"])).isoformat(timespec="seconds"),))
-            con.execute(f"""DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table}
-                        WHERE {cond} ORDER BY rowid DESC LIMIT -1 OFFSET ?)""", (cfg[key+"_rows"],))
-        con.execute("""DELETE FROM configs WHERE id IN (SELECT id FROM
-            (SELECT id,ROW_NUMBER() OVER(PARTITION BY instance_id ORDER BY version DESC) AS n FROM configs)
-            WHERE n>?)""",(cfg["revisions"],))
+            delete(key, f"DELETE FROM {table} WHERE {cond} AND {column} < ?",
+                        ((now-dt.timedelta(days=cfg[key+"_days"])).isoformat(timespec="seconds"),))
+            order = "completed_at DESC,rowid DESC" if key=="command" else "rowid DESC"
+            delete(key, f"""DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table}
+                        WHERE {cond} ORDER BY {order} LIMIT -1 OFFSET ?)""", (cfg[key+"_rows"],))
+        delete("configs","""DELETE FROM configs WHERE id IN (SELECT id FROM
+            (SELECT c.id,ROW_NUMBER() OVER(PARTITION BY c.instance_id
+             ORDER BY (c.version=i.config_version) DESC,c.version DESC) AS n FROM configs c
+             JOIN node_instances i ON i.id=c.instance_id) WHERE n>?)""",(cfg["revisions"],))
         rows = con.execute("""SELECT * FROM (SELECT id,storage_name,size_bytes,
             ROW_NUMBER() OVER(PARTITION BY team_id,target ORDER BY created_at DESC,rowid DESC) AS n
             FROM agent_packages) WHERE n>1 ORDER BY n DESC""").fetchall()
@@ -242,16 +277,20 @@ def prune(con, folder, backup_dir, cfg):
         # Under storage pressure discard old samples first, then completed jobs and audit history.
         ceiling = cfg["database_mb"]*MIB*cfg["cleanup_percent"]//100
         if db_used(con) >= ceiling:
-            for table, cond in (("traffic_samples","1"),("agent_commands","status IN ('failed','succeeded')"),("audit_events","1")):
+            for table,key,cond in (("traffic_samples","traffic","1"),("link_history","quality","1"),
+                                   ("agent_commands","command","status IN ('failed','succeeded')"),("audit_events","audit","1")):
+                order = {"link_history":"bucket","agent_commands":"completed_at"}.get(table,"rowid")
                 while db_used(con) > ceiling*0.9:
-                    if not con.execute(f"""DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table}
-                                         WHERE {cond} ORDER BY rowid LIMIT 5000)""").rowcount:
+                    if not delete(key,f"""DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table}
+                                         WHERE {cond} ORDER BY {order} LIMIT 5000)"""):
                         break
-        result = {"rows":con.total_changes-before,"packages":len(removed)}
-    for p in removed:
-        if p.parent == folder:
-            p.unlink(missing_ok=True)
+        result = {"rows":sum(counts.values()),"by_type":counts,"uploaded":len(removed),"trigger":trigger}
+    for path in removed:
+        if path.parent == folder:
+            path.unlink(missing_ok=True)
     result["backups"] = prune_backups(backup_dir, cfg)
+    result["managed"] = runtime.prune() if runtime is not None else 0
+    result["packages"] = result["uploaded"] + result["managed"]
     result["time"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     result["pressure"] = db_used(con) >= ceiling
     with con:
