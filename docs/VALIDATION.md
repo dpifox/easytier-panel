@@ -1,3 +1,22 @@
+# easytier-panel v1.1.0 验证范围
+
+在 Linux x86_64 使用临时目录、临时数据库和本机回环地址运行。以下命令从包根目录执行。尖括号部分指向本机解压出的文件或目录，运行时请替换成实际路径。
+
+| 入口 | 覆盖内容 |
+|---|---|
+| `bash scripts/test.sh` | 原有安装、升级、身份与角色、通信、实例、配置、监控、互通及脚本测试。新增控制 API 及前端回归。 |
+| `python3 tests/online_release_test.py <v1.0.7原版解压目录> <附件目录>` | 只替换临时测试脚本的下载函数。新装、旧版内置升级脚本和新版升级入口，核对旧登录会话、品牌、配对凭据、IP、TOML、备份完整性、错误摘要和同版跳过。 |
+| `python3 scripts/check-release.py <附件目录>` | 对照 SHA256SUMS，验证压缩包、版本、内外脚本及三种架构的节点包。正式发布后追加 `--latest` 检查实际 GitHub 元数据和两条一键链接。 |
+| `python3 tests/control_test.py` | 连接去重、历史采样、模板及独立默认值、冲突、ACL、密钥、历史恢复、Portal 地址保留与一次性回执、Viewer 限制。Node.js 运行页面代码并连接测试 HTTP 服务，覆盖两套主题、排名筛选、二维码编码和批量加入。 |
+| `python3 tests/upgrade_from_107.py <原版解压目录>` | 用 v1.0.7 原安装器创建测试实例，原地升级并复查登录、网络及节点 ID、静态地址、原始 TOML、备份、SQLite 完整性及外键。 |
+| `python3 tests/live_pairing.py` 和 `python3 tests/tls_transport_test.py` | 本地 Agent 下载、安装、配对、心跳，临时 TLS 代理下的断线、轮询回退及 WSS 重连。 |
+| `python3 tests/live_portal.py <core> <cli>` | 本机面板、Agent 与 2.6.4 Core/CLI 真实启动，验证 ACL 和 Portal 配置下发、读取结果及命令历史脱敏。 |
+| `ET_TEST_CORE=<core> ET_TEST_CLI=<cli> python3 tests/control_test.py` | 额外启动真实 Core，使用 CLI 确认 ACL 端口以及 WireGuard 配置可读取。 |
+
+发布前另在回环 HTTPS 测试服务中运行两份未改写的在线脚本，检查下载重定向、终端输入及无终端版本检查。线上 v1.1.0 附件需在正式发布后复核，步骤见[发布说明](RELEASE.md)。安装测试还覆盖新版文件缺失或节点包损坏时旧进程继续服务。
+
+另含可选 Playwright 测试，安装相应浏览器与 Node.js Playwright 后使用 `ET_TEST_BROWSER=1 python3 tests/control_test.py`。本次未在可用的真实浏览器中完成点击与移动端视觉检查。前端回归使用模拟 DOM。Windows 任务与系统服务部分使用测试替身，未在真实 Windows、ARM 或生产主机运行。2.7 测试用的是配置和 JSON 回包样例。没有实测跨主机 TUN 流量、ACL 数据包放行和拦截、手机扫码或 WireGuard 握手。
+
 # easytier-panel v1.0.7 验证范围
 
 - 使用临时 SQLite 数据库和本机 HTTP 服务验证单层与多层转发、伪造来源、白名单预检不写入、保存防误锁、登录保护和节点路径。
