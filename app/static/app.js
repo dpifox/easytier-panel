@@ -53,7 +53,7 @@ function renderPackages() {
   const upload = canUpload ? `<details class="package-upload">
     <summary>上传自定义 Agent 包</summary>
     <form id="packageForm" class="form-grid">
-      <div class="field"><label for="packageVersion">包版本（与 manifest.json 一致）</label><input id="packageVersion" name="version" value="1.2.0" required></div>
+      <div class="field"><label for="packageVersion">包版本（与 manifest.json 一致）</label><input id="packageVersion" name="version" value="1.3.0" required></div>
       <div class="field"><label for="packageArch">目标架构</label><select id="packageArch" name="target">
         ${Object.entries(architectureNames).map(([target, label]) => `<option value="${target}">${label}</option>`).join('')}
       </select></div>
@@ -1079,13 +1079,14 @@ const storageSections=[
  ['清理计划',{interval_minutes:'执行间隔（分钟）',database_mb:'数据库上限（MiB）',cleanup_percent:'提前清理阈值（%）'}],
  ['采样与连接质量',{traffic_days:'流量保留天数',traffic_rows:'流量最大条数',quality_hours:'直连率趋势保留时长（小时）',peer_days:'对端快照保留天数（0 不按天删除）'}],
  ['历史记录',{map_days:'映射访问日志与采样保留天数',map_rows:'映射日志与采样各自最大条数',audit_days:'审计保留天数',audit_rows:'审计最大条数',command_days:'已完成命令保留天数',command_rows:'已完成命令最大条数',revisions:'每个实例的配置版本数（含当前）'}],
- ['安装包与日志',{upload_mb:'上传包上限（MiB）',package_keep:'每种架构保留包数',managed_mb:'GitHub 缓存上限（MiB）',panel_log_mb:'面板单份日志轮换阈值（MiB）',log_mb:'节点 Core 日志清理阈值（MiB，0 关闭）'}],
- ['备份',{backup_keep:'备份保留份数',backup_mb:'备份总量（MiB，0 不限）'}]
+ ['安装包与日志',{upload_mb:'上传包上限（MiB）',package_keep:'每种架构保留包数',managed_mb:'GitHub 缓存上限（MiB）',panel_log_mb:'面板单份日志轮换阈值（MiB）',log_mb:'节点 Core 日志清理阈值（MiB，0 关闭）',agent_log_mb:'节点 Agent 日志清理阈值（MiB，0 关闭）'}],
+ ['备份',{backup_keep:'备份保留份数',backup_mb:'备份总量（MiB，0 不限）'}],
+ ['网络诊断',{node_days:'节点直连率保留天数',node_rows:'节点趋势最大条数',path_days:'普通链路保留天数',path_rows:'普通链路最大条数',focus_days:'关键链路保留天数',focus_rows:'关键链路最大条数',relay_days:'中继负载保留天数',relay_rows:'中继负载最大条数',event_days:'连接事件保留天数',event_rows:'连接事件最大条数'}]
 ];
 function storagePage(){
  const s=state.storage,c=s.settings,r=s.last||{},counts=s.row_counts||{};
  const bar=(t,used,max)=>`<div class="item"><div class="row"><b>${t}</b><span class="${max&&used>max?'hot':''}">${fmt(used)} / ${max?fmt(max):'不限'}</span></div>${max?`<progress value="${Math.min(used,max)}" max="${max}"></progress>`:''}</div>`;
- const names=[['流量采样','traffic_samples','traffic'],['直连率采样','link_history','quality'],['对端快照','peer_snapshots','peers'],['历史及当前配置','configs','configs'],['已完成命令','commands','command'],['审计记录','audit_events','audit'],['映射日志和采样','mapping','mapping']];
+ const names=[['流量采样','traffic_samples','traffic'],['直连率采样','link_history','quality'],['对端快照','peer_snapshots','peers'],['历史及当前配置','configs','configs'],['已完成命令','commands','command'],['审计记录','audit_events','audit'],['映射日志和采样','mapping','mapping'],...['nodes','links','focus','relay','events'].map((key,i)=>[['节点趋势','普通链路','关键链路','中继负载','连接事件'][i],'diag_'+key,'diag_'+key])];
  const last=r.time?date(r.time)+(r.trigger==='manual'?' · 手动':r.trigger==='auto'?' · 自动':''):'尚未执行';
  const pct=s.database_limit_bytes?100*s.used_bytes/s.database_limit_bytes:0;
  return `<div class="split"><section class="panel">${panelHead('空间使用',`磁盘可用 ${fmt(s.database_volume_free_bytes)} · 内置包 ${fmt(s.bundle_bytes)}`,btn('refresh','刷新','','secondary small'))}
@@ -1099,7 +1100,7 @@ function storagePage(){
  <section class="panel">${panelHead(c.auto?'已启用自动清理':'自动清理已关闭','上次执行 · '+last)}
  ${table(['数据类型','当前条数','上次清理'],names.map(([name,k,t])=>[name,counts[k]??'—',r.by_type?r.by_type[t]||0:'—']))}
  <p>排队或执行中的命令 ${counts.active_commands??0} 条。保留当前配置、累计用量、配额和互通恢复数据。</p>
- ${r.time?`<p>上次清理 ${r.rows} 条记录、${r.packages} 个安装包、${r.backups} 份备份。${r.by_type?'其中过期登录记录 '+(r.by_type.login||0)+' 条，托管包 '+r.managed+' 个。':''}</p>`:''}
+ ${r.time?`<p>上次清理 ${r.rows} 条记录、${r.packages} 个安装包、${r.backups} 份备份、${r.incomplete||0} 个过期备份临时文件。${r.by_type?'其中过期登录记录 '+(r.by_type.login||0)+' 条，托管包 '+r.managed+' 个。':''}</p>`:''}
  <p>${c.auto?'每 '+c.interval_minutes+' 分钟清理。达到 '+c.cleanup_percent+'% 时提前清理旧采样、已完成命令和审计记录。':'手动清理仍按已保存的保留策略执行。请注意备份和历史记录增长。'}</p>
  ${pct>=c.cleanup_percent?'<p class="hot">数据库已达到提前清理阈值，请检查上限和保留策略。</p>':''}
  ${owner()?btn('cleanup','立即清理'):''}</section></div>
@@ -1107,7 +1108,8 @@ function storagePage(){
  <form id="storageForm"><fieldset ${owner()?'':'disabled'}><label class="check-item"><input type="checkbox" name="auto" ${c.auto?'checked':''}>自动清理</label>
  ${storageSections.map(([title,fields],i)=>`<details ${i?'':'open'}><summary>${title}</summary><div class="form-grid">${Object.entries(fields).map(([k,t])=>{const [,lo,hi]=s.bounds[k];return field(k,t,c[k],`type="number" required min="${lo}" max="${hi}" step="1" title="允许范围 ${lo}–${hi}"`)}).join('')}</div>
  ${i===1?'<p>趋势按 5 分钟采样，显示所选时长。节点重新上报时会替换对端快照。</p>':''}
- ${i===3?'<p>节点 Core 日志在自动清理开启且阈值大于 0 时，由 Agent 在心跳后检查。面板日志轮换独立运行。</p>':''}
+ ${i===3?'<p>节点 Core 和 Agent 日志在自动清理开启且各自阈值大于 0 时，由 Agent 在心跳后检查，超限保留末尾 256 KiB。Agent 自身日志需要节点 v1.3.0 及以上。面板日志轮换独立运行。</p>':''}
+ ${i===5?'<p>节点趋势、普通链路和中继按 5 分钟汇总，关键链路按 1 分钟汇总，每个观察实例一个时间段算一条。前四项保留天数为 0 时停止采样并在清理时删除对应历史。事件至少保留 1 天。容量或条数上限可能提前淘汰历史。关闭中继采样后停用相关负载告警。</p>':''}
  ${i===4&&owner()?'<p>备份时刻可在 '+link('settings/access','访问与域名 →')+' 中修改。</p>':''}</details>`).join('')}
  ${owner()?formEnd('保存策略'):''}</fieldset></form></section>`;
 }
@@ -1166,7 +1168,7 @@ function render(){
  const m=machine(id),n=network(id),i=state.instances.find(x=>x.bound&&x.id===iid&&x.network_id===id);
  const page=section==='mappings'?mappingPage(id,tab):section==='nodes'?(m?nodeDetail(m,tab):nodeList()):
    section==='networks'?(id==='topology'?topologyPage():n?(i&&tab==='instance'?instancePage(n,i,sub):networkDetail(n,tab)):networksPage()):
-   section==='quality'?qualityPage(id,tab):section==='traffic'?trafficPage():section==='settings'?settingsPage(id):dashboard();
+   section==='quality'?(id==='diag'?dgPage(tab,iid,sub):qualityPage(id,tab)):section==='traffic'?trafficPage():section==='settings'?settingsPage(id):dashboard();
  document.title=label(section)+' · '+label('brand');
  $('#app').innerHTML=`<header><div class="bar">${logo()}<nav>${routes.map(k=>`<a href="#${k}" class="${section===k?'active':''}">${icon(k)}<span>${L(k)}</span></a>`).join('')}</nav>
  <div class="tools">${tool('refresh','refresh','刷新')+themeButton()}<a class="avatar" href="#settings/account" title="${esc(state.me.display_name)}">${esc(state.me.display_name.slice(0,1).toUpperCase())}</a></div>
@@ -1183,6 +1185,7 @@ async function reload(silent=false){
  const [section,id,tab,iid,sub]=path;
  const requests={machines:'/api/machines',networks:'/api/networks',instances:'/api/instances',usage:'/api/usage'};
  if(silent&&section==='mappings'&&$('[name=mapPick]:checked')){schedule();return}
+ if(section==='quality'&&id==='diag')requests.diag=dgRequest(path);
  if(section==='mappings')requests.mappings='/api/mappings'+(id==='detail'&&tab&&admin()?'?id='+encodeURIComponent(tab):'');
  if(section==='home'){requests.mappings='/api/mappings?summary=1';requests.trend='/api/trend';requests.design='/api/network-design'}
  if(['home','nodes','networks','quality'].includes(section))requests.quality='/api/quality';
@@ -1242,7 +1245,7 @@ function logout(){
  seq++;clearTimeout(poll);closeModal();dirty=false;
  localStorage.removeItem('etcc_token');
  Object.assign(state,{me:null,token:'',security:null,control:null,quality:null,setup:false,runtime:null,packages:[],usage:[],instances:[],machines:[],networks:[]});
- state.mappings=null;state.users=[];history.replaceState(null,'',location.pathname);authView();
+ state.mappings=null;state.diag=null;state.users=[];history.replaceState(null,'',location.pathname);authView();
 }
 function handleError(err){
  if(err.status===401&&state.me&&err.message!=='当前密码不正确'){logout()}
@@ -1332,6 +1335,7 @@ async function installLink(id){
  <details><summary>仅复制 Linux 安装链接</summary><pre>${esc(r.install_url)}</pre>${btn('copy','复制链接')}</details>`);
 }
 document.addEventListener('input',e=>{
+ if(e.target.closest?.('#dgPick'))return;
  if(state.path?.[0]==='mappings'&&mapInput(e.target))return;
  if(updateOperations(e.target))return;
  if(e.target.id==='find'||e.target.id==='statusFilter'){
@@ -1349,6 +1353,7 @@ document.addEventListener('input',e=>{
  }
 });
 document.addEventListener('change',e=>{
+ if(e.target.closest?.('#dgPick')){Promise.resolve(dgChange(e.target)).catch(handleError);return}
  if(e.target.id==='logoFile')return chooseLogo(e.target);
  if(e.target.closest('.entry')&&e.target.tagName==='SELECT'){
     const row=e.target.closest('.entry'),custom=e.target.value==='raw';
@@ -1367,6 +1372,7 @@ document.addEventListener('click',async e=>{
  const {action:a,id}=b.dataset;
  b.disabled=true;
  try{
+   if(a.startsWith('dg-'))return await dgAction(a.slice(3),id);
    if(a.startsWith('map-'))return await mappingAction(a.slice(4),id);
    if(a.startsWith('op-'))return await operations(a,id,b);
    if(a==='add-client'||a==='preview-source')return await previewSource(b.form,a==='add-client');
@@ -1516,6 +1522,7 @@ document.addEventListener('submit',async e=>{
  f.dataset.sending='1';if(submit)submit.disabled=true;
  try{
    switch(f.id){
+     case 'dgRange':case 'dgSettings':case 'dgWatch':case 'dgCapacity':return await dgSubmit(f,v);
      case 'mapSettings':case 'mapForm':return await mapSubmit(f,fd,v);
      case 'authForm':{
        if(f.cloud){

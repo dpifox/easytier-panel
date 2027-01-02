@@ -28,6 +28,13 @@ function outdated(m){
 function attention(){
  const list=[],items=Object.values(health().nodes);
  const add=(level,title,note,to,key=title)=>list.push({level,title,note,to,key});
+ for(const issue of health().alerts||[]){
+   const from=health().nodes[issue.a],to=health().nodes[issue.b];
+   if(!from?.fresh||issue.b&&!to?.fresh)continue;
+   const where=issue.b?'pair':issue.reason==='load'?'relay':'node';
+   add(issue.reason==='gateway'?0:1,from.name+(to?' → '+to.name:'')+' · '+issue.title,issue.detail,
+       dgPath(where,issue.a,issue.b||''),'diag-'+issue.a+'-'+(issue.b||'')+'-'+issue.reason);
+ }
  for(const rule of state.mappings?.rules||[]){
    if(!rule.enabled||!rule.bound||!state.mappings.nodes?.[rule.machine_id]?.settings.enabled)continue;
    const r=rule.report||{};
@@ -102,7 +109,7 @@ function qualityPage(nid,flag){
  const ts=[...new Set(health().pairs.flatMap(p=>(p.tunnel||'').split(',').filter(Boolean)))].sort();
  const sel=(k,t,o)=>select(k,t,o,f[k]).replace(' required','');
  return head('连接质量','同一网络内每对节点计一次，任一端报告直连即记直连。延迟和丢包取同类报告中较高的读数。',btn('op-limit','告警阈值 · '+latencyLimit()+' ms'))+
- `<section class="panel"><div id="qFilters" class="op-grid">
+ dgNav()+`<section class="panel"><div id="qFilters" class="op-grid">
  ${sel('network','主网络',[['','全部网络'],...state.networks.map(n=>[n.id,n.name])])}
  ${sel('mode','连接方式',[['','全部连接'],['p2p','P2P 直连'],['relay','中继'],['disabled','配置禁用 P2P'],['eligible','排除禁用 P2P']])}
  ${sel('protocol','隧道协议',[['','全部协议'],...ts.map(x=>[x,x])])}
@@ -144,7 +151,7 @@ function qualityResults(){
  const grid=relay?table(['排名','主网络','下一跳','中继连接数','最高延迟'],relays.slice(start,end).map((x,j)=>[start+j+1,esc(network(x.network)?.name),esc(x.name),x.n,delayText(x.latencies.length?Math.max(...x.latencies):null)]),'没有已知下一跳的中继连接'):
  table(['排名','主网络','节点 A','节点 B','路径 / 协议','延迟','丢包率','详情'],rows.slice(start,end).map((p,j)=>[start+j+1,esc(network(p.network)?.name),endpoint(ns[p.a]),endpoint(ns[p.b]),
  esc(modeText(p))+(p.disabled?'<small>配置禁用 P2P</small>':'')+(p.mixed?'<small>双端报告不同</small>':''),
- `<b class="${p.latency>=latencyLimit()?'hot':''}">${delayText(p.latency)}</b>`,lossText(p.loss),link(instanceURL(ns[p.a])+'/traffic','监控')]),'没有匹配的连接，请检查筛选条件或等待节点上报');
+ `<b class="${p.latency>=latencyLimit()?'hot':''}">${delayText(p.latency)}</b>`,lossText(p.loss),dgLink(p.a,p.b,'历史')+' · '+link(instanceURL(ns[p.a])+'/traffic','监控')]),'没有匹配的连接，请检查筛选条件或等待节点上报');
  return `<div class="rate-panel"><div><small>${f.network?'网络':'全局'}直连率</small><strong>${r.value}</strong></div><div><b>${r.desc}</b><small>筛选后 ${match.value} · ${match.desc}</small></div>${btn('op-reset','清除筛选','','secondary small')}</div>
  <details class="trend" open><summary>直连率趋势 · 随主网络切换</summary>${trendChart(f.network)}</details>
  <p class="hint">${relay?'按观测到的中继连接数统计，无法代表带宽占用。':'未采集的读数显示为 —，按数值排名时排在末尾。'}</p>
@@ -158,10 +165,10 @@ function deviceLinks(m){
  const r=rateInfo(links);
  return `<section class="panel">${panelHead('连接与速率',r.desc+' · 直连率 '+r.value+' · 仅统计可识别的在线成员',link('quality','全网排名'))}
  <div class="actions">${link('nodes/'+m.id+'/connections','全部网络',selected?'btn secondary small':'btn small')}${items.map(i=>link('nodes/'+m.id+'/connections/'+i.id,network(i.network_id)?.name,i===selected?'btn small':'btn secondary small')).join('')}</div>
- ${table(['网络','虚拟 IP','本机 NAT（对端上报）','接收 / 秒','发送 / 秒','状态','操作'],instances.map(i=>[esc(network(i.network_id)?.name),esc(i.virtual_ipv4),esc(i.nat||'—'),bitText(i.fresh?i.rx_rate_bps:null),bitText(i.fresh?i.tx_rate_bps:null),badge(i.fresh?'online':i.telemetry_status==='ok'?'offline':i.telemetry_status),link(instanceURL(i)+'/traffic','全部 Peer')+(canEdit()?' · '+link(instanceURL(i),'配置'):'')]))}
+ ${table(['网络','虚拟 IP','本机 NAT（对端上报）','接收 / 秒','发送 / 秒','状态','操作'],instances.map(i=>[esc(network(i.network_id)?.name),esc(i.virtual_ipv4),esc(i.nat||'—'),bitText(i.fresh?i.rx_rate_bps:null),bitText(i.fresh?i.tx_rate_bps:null),badge(i.fresh?'online':i.telemetry_status==='ok'?'offline':i.telemetry_status),link(dgPath('node',i.id),'直连趋势')+' · '+link(instanceURL(i)+'/traffic','全部 Peer')+(canEdit()?' · '+link(instanceURL(i),'配置'):'')]))}
  ${table(['对端','路径','延迟','丢包','更新时间'],links.sort(slower('latency')).map(p=>{
  const other=h.nodes[h.nodes[p.a].machine_id===m.id?p.b:p.a];
- return [link('nodes/'+other.machine_id,other.name),esc(modeText(p)),delayText(p.latency),lossText(p.loss),date(p.at)]}))}</section>`;
+ return [link('nodes/'+other.machine_id,other.name),esc(modeText(p))+' · '+dgLink(other.id===p.b?p.a:p.b,other.id,'历史'),delayText(p.latency),lossText(p.loss),date(p.at)]}))}</section>`;
 }
 
 // Configuration editors share one preview, concurrency check and command queue.

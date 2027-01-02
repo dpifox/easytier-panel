@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0,str(Path(__file__).resolve().with_name("ws.zip")))
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 INSTALL_URL = SERVER_URL = os.environ.get("ET_PANEL_URL", "").rstrip("/")
 PAIRING_CODE = os.environ.get("ET_PANEL_PAIRING_CODE", "")
 STATE_DIR = Path(os.environ.get("ET_AGENT_STATE_DIR", "/opt/easytier-agent/state"))
@@ -1299,6 +1299,23 @@ def request_removal(command):
     atomic_write_bytes(STATE_DIR/'retire.request',data)
 
 
+def trim_node_log(logfile,limit):
+    """Preserve the append handle and last 256 KiB. Do not traverse links."""
+    import stat
+    if type(limit) is not int or not 1<=limit<=4096:return
+    try:before=logfile.lstat()
+    except FileNotFoundError:return
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink!=1 or before.st_size<=limit*1048576:return
+    fd=os.open(logfile,os.O_RDWR|getattr(os,'O_NOFOLLOW',0)|getattr(os,'O_BINARY',0))
+    with os.fdopen(fd,'r+b') as handle:
+        if not os.path.samestat(before,os.fstat(fd)):return
+        handle.seek(-262144,os.SEEK_END)
+        tail=handle.read(262144)
+        handle.seek(0)
+        handle.write(tail)
+        handle.truncate()
+
+
 def send_heartbeat(token: str, proc: subprocess.Popen | None) -> subprocess.Popen | None:
     running = core_is_running(proc)
     now=time.monotonic()
@@ -1320,20 +1337,9 @@ def send_heartbeat(token: str, proc: subprocess.Popen | None) -> subprocess.Pope
     if LINK:
         for k in due:LINK.sample[k]=now
         LINK.update(response.get('communication'))
-    limit = response.get("log_mb")
-    logfile = STATE_DIR / "easytier-core.log"
-    if type(limit) is int and 1 <= limit <= 4096:
-        try:
-            if logfile.exists() and logfile.stat().st_size > limit*1024*1024:
-                # Core opens this file in append mode. Keep the last 256 KiB for diagnostics.
-                with logfile.open("r+b") as handle:
-                    handle.seek(-262144,os.SEEK_END)
-                    tail = handle.read(262144)
-                    handle.seek(0)
-                    handle.write(tail)
-                    handle.truncate()
-        except OSError as exc:
-            log(f"Log cleanup failed: {exc}")
+    for name,option in (("easytier-core.log","log_mb"),("agent.log","agent_log_mb")):
+        try:trim_node_log(STATE_DIR/name,response.get(option))
+        except OSError as exc:log(f"Log cleanup failed: {exc}")
     proc = reconcile_quota(proc,response.get("quota"))
     if MAPPER:MAPPER.sync(response.get("mapping"),proc,now)
     return proc
@@ -1484,6 +1490,43 @@ def read_portal(payload):
     return dict(connected=info.get('connected_clients') or [],config=info.get('client_config','') if name else '')
 
 
+def diagnostic_ping(payload):
+    """One operator-initiated, short ICMP test. Only the local managed overlay is eligible."""
+    iid=str(payload.get('instance_id',''))
+    if not re.fullmatch(r'[a-f0-9-]{36}',iid) or not 0<=payload.get('expires',0)-time.time()<=180:
+        raise ValueError('检测已过期，请重新发起')
+    cfg=tomllib.loads((CONFIG_DIR/(iid+'.toml')).read_text())
+    src=ipaddress.IPv4Interface(cfg['ipv4'])
+    dst=ipaddress.IPv4Address(payload['target'])
+    flags=cfg.get('flags',{})
+    dev=flags.get('dev_name','')
+    if (not re.fullmatch(r'[a-zA-Z0-9_.-]{1,15}',dev) or flags.get('no_tun') or cfg.get('dhcp') or
+        str(src)!=payload['source'] or dst not in src.network or dst in (src.ip,src.network.network_address,src.network.broadcast_address)
+        or dst.is_multicast or dst.is_loopback or dst.is_unspecified or dst.is_link_local or dst.is_reserved):
+        raise ValueError('需要同一 TUN 网段内的有效固定虚拟地址')
+    if mapping_interfaces().get(str(src.ip),('',))[0]!=dev or dev in ('lo','lo0'):
+        raise ValueError('实例网卡未就绪，已取消检测')
+    if os.name=='nt':
+        exe=str(Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32/ping.exe')
+        args=[exe,'-4','-n','1','-w','700','-S',str(src.ip),str(dst)]
+    else:
+        args=[system_binary('ping'),'-n','-I',dev,'-c','1','-W','1',str(dst)]
+    ms=[]
+    for _ in range(5):
+        before=time.monotonic()
+        try:
+            p=subprocess.run(args,capture_output=True,timeout=1.5,env=dict(os.environ,LC_ALL='C'))
+            if p.returncode not in (0,1):raise ValueError('请核对 ping 命令、网卡和 ICMP 权限')
+            match=re.search(rb'([=<])\s*(\d+(?:[.,]\d+)?)\s*ms\b',p.stdout,re.I)
+            if p.returncode==0 and match:
+                ms.append(float(match[2].replace(b',',b'.'))*(.5 if match[1]==b'<' else 1))
+            else:ms.append(None)
+        except subprocess.TimeoutExpired:ms.append(None)
+        time.sleep(max(0,.2-(time.monotonic()-before)))
+    return dict(ms=ms)
+
+
+
 def execute_command(proc: subprocess.Popen | None, command: dict) -> tuple[subprocess.Popen | None, dict]:
     kind = command.get("command_type")
     payload = command.get("payload") or {}
@@ -1496,6 +1539,9 @@ def execute_command(proc: subprocess.Popen | None, command: dict) -> tuple[subpr
         raise RuntimeError("Instance is detached or the traffic quota has been reached")
     if os.name=="nt" and kind in ("apply_network_link","remove_network_link"):
         raise RuntimeError("仅 Linux 支持网关互通")
+    if kind == "diag_ping":
+        if not core_is_running(proc):raise ValueError('Core 未运行')
+        return proc,diagnostic_ping(payload)
     if kind == "portal_read":
         return proc,read_portal(payload)
     if kind == "deploy_config":

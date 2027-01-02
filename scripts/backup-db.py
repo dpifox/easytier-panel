@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import datetime as dt
+import fcntl
 from contextlib import closing
 import os
 import shutil
@@ -37,8 +38,9 @@ stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
 target = backup_dir / f"data-{stamp}.db"
 staging = target.with_suffix(".partial")
 # Exclusive creation prevents following a pre-existing symlink or reusing stale data.
-os.close(os.open(staging, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+staging_fd=os.open(staging, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
 try:
+    fcntl.flock(staging_fd,fcntl.LOCK_EX)
     with closing(sqlite3.connect(source.resolve().as_uri()+"?mode=ro", uri=True, timeout=10)) as src:
         cfg = policy.settings(src) if src.execute("SELECT 1 FROM sqlite_master WHERE name='schema_meta'").fetchone() else policy.DEFAULT
         with closing(sqlite3.connect(staging, timeout=10)) as dst:
@@ -49,6 +51,7 @@ try:
     policy.private_file(staging)
     staging.replace(target)
 finally:
+    os.close(staging_fd)
     staging.unlink(missing_ok=True)
 if cfg["auto"]:
     policy.prune_backups(backup_dir, cfg)

@@ -3,6 +3,7 @@ import time
 import tomllib
 import transport
 import policy
+import diagnostics
 
 def snapshot(db,team,history=True):
     cfg=transport.config(db,team)
@@ -15,6 +16,7 @@ def snapshot(db,team,history=True):
         (julianday('now')-julianday(i.last_telemetry_at))*86400 age,
         (julianday('now')-julianday(m.last_seen_at))*86400 heartbeat,
         (SELECT status FROM agent_commands WHERE instance_id=i.id AND command_type='deploy_config' ORDER BY rowid DESC LIMIT 1) deployment,
+        (julianday('now')-julianday(t.sampled_at))*86400 traffic_age,
         t.rx_rate_bps,t.tx_rate_bps FROM node_instances i JOIN machines m ON i.machine_id=m.id
         LEFT JOIN configs c ON c.instance_id=i.id AND c.version=i.config_version
         LEFT JOIN traffic_samples t ON t.id=(SELECT id FROM traffic_samples WHERE instance_id=i.id ORDER BY id DESC LIMIT 1)
@@ -24,6 +26,9 @@ def snapshot(db,team,history=True):
         except (ValueError,AttributeError): i['disabled']=False
         i['fresh']=bool(i['heartbeat'] is not None and i['heartbeat']<offline and i['age'] is not None
             and i['age']<freshness and i['telemetry_status']=='ok' and i['observed_state']=='running')
+        traffic_age=i.pop('traffic_age')
+        if traffic_age is None or traffic_age>max(offline,2*cfg['traffic']+cfg['heartbeat']):
+            i['rx_rate_bps']=i['tx_rate_bps']=None
         nodes[i['id']]=i
         if i['fresh'] and i['node_peer_id']:
             key=(i['network_id'],i['node_peer_id'])
@@ -64,9 +69,11 @@ def sample(db):
     bucket=int(time.time())//300*300
     for team, in db.execute("SELECT id FROM teams"):
         counts={r[0]:[0,0] for r in db.execute("SELECT id FROM networks WHERE team_id=?",(team,))}
-        for p in snapshot(db,team,False)['pairs']:
+        current=snapshot(db,team,False)
+        for p in current['pairs']:
             counts[p['network']][0]+=int(p['mode']=='p2p')
             counts[p['network']][1]+=1
         with db:
+            diagnostics.relays(db,team,current,int(time.time()))
             db.executemany('INSERT OR REPLACE INTO link_history VALUES(?,?,?,?)',
                            [(k,bucket,*v) for k,v in counts.items()])

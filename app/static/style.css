@@ -340,3 +340,38 @@ dialog.wide td{white-space:normal;overflow-wrap:anywhere;max-width:270px}
 #mapRows td{overflow-wrap:anywhere}
 @media(max-width:1080px) and (min-width:781px){header nav{min-width:0;overflow-x:auto}header nav a{white-space:nowrap;gap:5px;padding-inline:7px}}
 @media(max-width:780px){.map-filters{grid-template-columns:repeat(2,minmax(0,1fr))}header nav{overflow-x:auto}header nav a{min-width:46px;white-space:nowrap}}
+
+/* Directional quality history */
+.dg .panel,.dg .metrics,.dg-tabs,.dg-pick{margin-bottom:20px}
+.dg-pick{display:flex;align-items:end;gap:14px;flex-wrap:wrap}
+.dg-pick .field{flex:1 1 178px;min-width:0;margin:0}
+.dg-pick select{max-width:100%;text-overflow:ellipsis}
+.dg .dg-charts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+.dg-plot{min-width:0;margin:14px 0;padding:16px 18px 12px;background:var(--soft);border-radius:14px}
+.dg-plot svg{display:block;width:100%;height:124px;margin:12px 0 2px}
+.dg-plot svg.dg-strip{height:24px}
+.dg-plot [data-action]{cursor:pointer}
+.dg-plot .dg-bar{fill:var(--blue)}
+.dg-plot g:hover .dg-bar{fill:var(--green)}
+.dg-plot .dg-amber{fill:#db8c24}
+.dg-hover{display:block;min-height:1.6em;margin-top:7px;overflow-wrap:anywhere}
+.dg-tag{display:inline-block;font-size:12px;font-weight:550;color:var(--muted);border-radius:7px;padding:4px 9px;background:var(--soft);white-space:nowrap}
+.dg-ok{background:var(--success);color:var(--positive)}
+.dg-warn{background:color-mix(in srgb,#dc921f 14%,var(--card));color:color-mix(in srgb,#c97f0a 65%,var(--ink))}
+.dg-matrix .table-wrap{max-height:68vh;overflow:auto}
+.dg-matrix td,.dg-matrix th{text-align:center;padding:9px;white-space:nowrap}
+.dg-matrix td:first-child,.dg-matrix th:first-child{position:sticky;left:0;background:var(--card);z-index:1}
+.dg-matrix th{position:sticky;top:0;background:var(--card);z-index:2}
+.dg-matrix th:first-child{z-index:3}
+.dg-matrix a.dg-tag{min-width:68px}
+.dg-matrix a.dg-tag:hover{box-shadow:inset 0 0 0 1px var(--blue)}
+@media(max-width:780px){
+ .dg .dg-charts{grid-template-columns:1fr;gap:0}
+ .dg .panel{min-width:0}
+ .dg-plot{padding:12px}
+ .dg-pick{gap:10px}
+ .dg-tabs{overflow-x:auto}
+ .dg-pick .field{flex-basis:145px}
+ .dg-plot small{font-size:11px}
+}
+

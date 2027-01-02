@@ -14,7 +14,13 @@ MIB = 1024 ** 2
 CLEAN_LOCK = threading.Lock()
 LABELS = set("brand welcome access security home nodes networks topology traffic communication settings users packages storage labels account bind config lans links quota activity monitor overview online incoming outgoing total install createNetwork createNode details events".split())
 # default, minimum, maximum
+DIAG_TABLES = dict(diag_nodes='node',diag_links='path',diag_focus='focus',diag_relay='relay',diag_events='event')
 BOUNDS = {
+    "node_days": (30,0,365), "node_rows": (150000,100,2000000),
+    "path_days": (7,0,90), "path_rows": (50000,100,1000000),
+    "focus_days": (7,0,90), "focus_rows": (60000,100,1000000),
+    "relay_days": (7,0,90), "relay_rows": (50000,100,1000000),
+    "event_days": (30,1,365), "event_rows": (50000,100,1000000),
     "database_mb": (int(os.getenv("DATABASE_MAX_SIZE_MB", "512")), 64, 8192),
     "cleanup_percent": (85, 50, 95),
     "traffic_days": (7, 1, 3650), "traffic_rows": (1000000, 100, 10000000),
@@ -23,7 +29,7 @@ BOUNDS = {
     "revisions": (20, 1, 200),
     "map_days": (7,1,365), "map_rows": (20000,100,500000),
     "quality_hours": (24, 1, 24), "peer_days": (0, 0, 3650),
-    "panel_log_mb": (10, 1, 256),
+    "panel_log_mb": (10, 1, 256), "agent_log_mb": (0,0,4096),
     "upload_mb": (int(os.getenv("AGENT_PACKAGES_MAX_TOTAL_MB", "1024")), 100, 8192),
     "package_keep": (int(os.getenv("AGENT_PACKAGE_RETAIN_PER_TARGET", "2")), 1, 20),
     "managed_mb": (512, 100, 8192), "log_mb":(0,0,4096),
@@ -224,6 +230,28 @@ def backups(folder):
                    and p.is_file() and not p.is_symlink()), key=lambda p: p.stem, reverse=True)
 
 
+def prune_incomplete(folder):
+    """Only stale backup staging files bearing our exact timestamp pattern."""
+    import fcntl
+    count=0
+    for p in folder.glob('data-*.partial'):
+        if not re.fullmatch(r'data-\d{8}-\d{6}-\d{6}\.partial',p.name):continue
+        try:
+            info=p.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_nlink!=1 or
+                    info.st_mtime>=time.time()-48*3600):continue
+            if any(Path(str(p)+s).exists() for s in ('-wal','-shm','-journal')):continue
+            fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+            try:
+                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                if os.path.samestat(info,os.fstat(fd)) and os.path.samestat(info,p.lstat()):
+                    p.unlink()
+                    count+=1
+            finally:os.close(fd)
+        except (FileNotFoundError,BlockingIOError):continue
+    return count
+
+
 def prune_backups(folder, cfg):
     items = backups(folder)
     total = sum(p.stat().st_size for p in items)
@@ -248,6 +276,11 @@ def prune(con, folder, backup_dir, cfg, runtime=None, trigger="manual"):
             n = con.execute(sql, params).rowcount
             counts[key] = counts.get(key,0)+n
             return n
+        for table,prefix in DIAG_TABLES.items():
+            cutoff=int(now.timestamp())-cfg[prefix+"_days"]*86400
+            delete(table,f"DELETE FROM {table} WHERE stamp<=?",(cutoff,))
+            delete(table,f"""DELETE FROM {table} WHERE rowid IN
+                   (SELECT rowid FROM {table} ORDER BY stamp DESC,rowid DESC LIMIT -1 OFFSET ?)""",(cfg[prefix+"_rows"],))
         cutoff=int(now.timestamp())-cfg["map_days"]*86400
         for table in ("mapping_events","mapping_samples"):
             delete("mapping",f"DELETE FROM {table} WHERE stamp<?",(cutoff,))
@@ -282,9 +315,9 @@ def prune(con, folder, backup_dir, cfg, runtime=None, trigger="manual"):
         # Under storage pressure discard old samples first, then completed jobs and audit history.
         ceiling = cfg["database_mb"]*MIB*cfg["cleanup_percent"]//100
         if db_used(con) >= ceiling:
-            for table,key,cond in (("mapping_events","mapping","1"),("mapping_samples","mapping","1"),("traffic_samples","traffic","1"),("link_history","quality","1"),
+            for table,key,cond in (*[(n,n,"1") for n in ("diag_links","diag_relay","diag_focus","diag_nodes","diag_events")],("mapping_events","mapping","1"),("mapping_samples","mapping","1"),("traffic_samples","traffic","1"),("link_history","quality","1"),
                                    ("agent_commands","command","status IN ('failed','succeeded')"),("audit_events","audit","1")):
-                order = {"link_history":"bucket","agent_commands":"completed_at"}.get(table,"rowid")
+                order = "stamp" if table in DIAG_TABLES else {"link_history":"bucket","agent_commands":"completed_at"}.get(table,"rowid")
                 while db_used(con) > ceiling*0.9:
                     if not delete(key,f"""DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table}
                                          WHERE {cond} ORDER BY {order} LIMIT 5000)"""):
@@ -293,6 +326,7 @@ def prune(con, folder, backup_dir, cfg, runtime=None, trigger="manual"):
     for path in removed:
         if path.parent == folder:
             path.unlink(missing_ok=True)
+    result["incomplete"] = prune_incomplete(backup_dir)
     result["backups"] = prune_backups(backup_dir, cfg)
     result["managed"] = runtime.prune() if runtime is not None else 0
     result["packages"] = result["uploaded"] + result["managed"]

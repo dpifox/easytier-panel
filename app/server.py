@@ -13,6 +13,7 @@ import portmap
 import control
 import copy
 import quality
+import diagnostics
 import login_security
 import transport
 from contextlib import closing
@@ -70,7 +71,7 @@ def encode_logo(data):
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 NATIVE = os.getenv("ET_NATIVE")=="1"
 STOP = threading.Event()
 ROOT = Path(__file__).resolve().parent
@@ -334,6 +335,7 @@ def init_db() -> None:
     policy.migrate(con)
     control.migrate(con)
     portmap.migrate(con)
+    diagnostics.migrate(con)
     RUNTIME.limit = policy.settings(con)["managed_mb"] * policy.MIB
     # Backward-compatible schema upgrades for databases created by v0.6.0.
     upgrades = {
@@ -743,12 +745,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if path.startswith("/agent/v1/"):
                     self.agent_api(con, path, method); return
                 user_id, user = self.current_user(con)
+                if path=="/api/diagnostics":
+                    return self.api_diagnostics(con,user_id,method,query)
                 if path == "/api/mappings":
                     return self.api_mappings(con,user_id,method,query)
                 if path == "/api/quality" and method=="GET":
                     team=self.require_team_role(con,user_id,ROLES)
                     con.execute("BEGIN")
-                    return self.send_json(200,quality.snapshot(con,team))
+                    data=quality.snapshot(con,team)
+                    data["alerts"]=diagnostics.notifications(con,team,int(time.time()))
+                    return self.send_json(200,data)
                 control_match=re.fullmatch(r"/api/networks/([^/]+)/control(?:/(secret|preview|apply|portal|reply))?",path)
                 if control_match:
                     try:
@@ -952,6 +958,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if status == 200 and SECURITY is not self.security:
             raise ApiError(409, "登录规则已更改，请刷新登录页")
         self.send_json(status, result)
+
+    def api_diagnostics(self,con,user_id,method,query):
+        team=self.require_team_role(con,user_id,ROLES if method=="GET" else ("owner","admin"))
+        try:
+            if method=="GET":
+                con.execute("BEGIN")
+                result=diagnostics.read(con,team,query)
+            elif method=="POST":
+                body=self.json_body(8192)
+                with con:
+                    con.execute("BEGIN IMMEDIATE")
+                    self.current_user(con)
+                    result=diagnostics.change(con,team,user_id,body,utcnow())
+                    audit(con,team,user_id,body["op"],"diagnostics",body.get("a"),{"target":body.get("b")})
+            else:raise ApiError(405,"Method not allowed")
+        except (ValueError,KeyError,TypeError,AttributeError,OverflowError,sqlite3.IntegrityError) as err:
+            raise ApiError(400,str(err) if isinstance(err,ValueError) else "请检查诊断参数和节点状态")
+        self.send_json(200,result)
 
     def api_mappings(self,con,user_id,method,query):
         team=self.require_team_role(con,user_id,ROLES if method=="GET" else ("owner","admin"))
@@ -2222,6 +2246,8 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
         last = policy.read(con,"last_cleanup")
         row_counts = {table:con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in
             ("traffic_samples","link_history","peer_snapshots","audit_events","configs")}
+        for table in diagnostics.TABLES:
+            row_counts[table]=con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         row_counts["mapping"] = con.execute("SELECT (SELECT COUNT(*) FROM mapping_events)+(SELECT COUNT(*) FROM mapping_samples)").fetchone()[0]
         row_counts["commands"] = con.execute("SELECT COUNT(*) FROM agent_commands WHERE status IN ('failed','succeeded')").fetchone()[0]
         row_counts["active_commands"] = con.execute("SELECT COUNT(*) FROM agent_commands WHERE status IN ('pending','running')").fetchone()[0]
@@ -2443,6 +2469,8 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
                     raise ApiError(401, "配对码无效或已过期")
                 # A pairing code may move an existing machine to a different host.
                 # Keep rules and counters, revoke prior forwarding permissions.
+                con.execute("DELETE FROM diag_live WHERE a IN (SELECT id FROM node_instances WHERE machine_id=?)",(machine["id"],))
+                con.execute("UPDATE agent_commands SET status='failed',completed_at=? WHERE command_type='diag_ping' AND machine_id=? AND status IN ('pending','running')",(utcnow(),machine["id"]))
                 con.execute("UPDATE mapping_nodes SET config='{}',inventory='[]',seen=0,revision=revision+1 WHERE mid=?",(machine['id'],))
                 con.execute("UPDATE mapping_rules SET probe='' WHERE mid=?",(machine['id'],))
             transport.invalidate()
@@ -2456,6 +2484,7 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
             with con:
                 con.execute("BEGIN IMMEDIATE")
                 machine=self.agent_machine(con)
+                diagnostics.machine_change(con,machine,source,body.get('core_running'),int(time.time()))
                 if source:
                     con.execute("INSERT OR REPLACE INTO node_addresses VALUES(?,?)",(machine['id'],str(source)))
                 agent_url = str(body.get("panel_url") or "")[:1024]
@@ -2482,13 +2511,22 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
                         for peer in peers[:1000]:
                             con.execute("""INSERT INTO peer_snapshots(instance_id,peer_id,ipv4,hostname,next_hop_peer_id,cost,mode,tunnel_type,nat_type,latency_ms,loss_rate,rx_bytes,tx_bytes,rx_packets,tx_packets,version,observed_at)
                               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(instance_id,str(peer.get("peer_id","")),str(peer.get("ipv4") or ""),str(peer.get("hostname") or ""),peer.get("next_hop_peer_id"),int(peer.get("cost") or 0),str(peer.get("mode") or "unknown"),peer.get("tunnel_type"),peer.get("nat_type"),peer.get("latency_ms"),peer.get("loss_rate"),int(peer.get("rx_bytes") or 0),int(peer.get("tx_bytes") or 0),int(peer.get("rx_packets") or 0),int(peer.get("tx_packets") or 0),peer.get("version"),now))
+                        # Reject a malformed diagnostic sample without losing the heartbeat.
+                        con.execute("SAVEPOINT diag")
+                        try:
+                            diagnostics.observe(con,machine["team_id"],instance_id,peers,int(time.time()))
+                        except (ValueError,TypeError,OverflowError,KeyError,AttributeError) as exc:
+                            con.execute("ROLLBACK TO diag")
+                            print("Skipped diagnostic sample:",type(exc).__name__,flush=True)
+                        finally:con.execute("RELEASE diag")
                 blocked = policy.blocked(policy.summary(con,machine["team_id"],machine["id"]))
                 detached = [x[0] for x in con.execute("SELECT id FROM node_instances WHERE machine_id=? AND bound=0 ORDER BY id",(machine["id"],))]
                 if detached:
                     blocked["detached"] = detached
             cfg = policy.settings(con)
             comm = transport.config(con,machine["team_id"])
-            response = {"status":"ok","communication":comm,"quota":blocked,"log_mb":cfg["log_mb"] if cfg["auto"] else 0}
+            response = {"status":"ok","communication":comm,"quota":blocked,"log_mb":cfg["log_mb"] if cfg["auto"] else 0,
+                        "agent_log_mb":cfg["agent_log_mb"] if cfg["auto"] else 0}
             if body.get("mapping_v1") is True:
                 try:
                     with con:
@@ -2572,6 +2610,13 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
             now = utcnow()
             with con:
                 con.execute("UPDATE agent_commands SET status=?,result_json=?,completed_at=? WHERE id=?",(status,json.dumps(result,ensure_ascii=False)[:16000],now,command_id))
+                if row["command_type"]=="diag_ping":
+                    diagnostics.probe_result(con,row,status,result,int(time.time()))
+                if row["command_type"]=="deploy_config" and row["instance_id"]:
+                    diagnostics.event(con,row["instance_id"],None,int(time.time()),'config','配置下发成功' if status=='succeeded' else '配置下发失败')
+                if row["command_type"]=="restart_core" and status=="succeeded":
+                    for a, in con.execute("SELECT id FROM node_instances WHERE machine_id=? AND bound=1",(machine['id'],)):
+                        diagnostics.event(con,a,None,int(time.time()),'core','Core 重启成功')
                 if row["command_type"]=="uninstall":
                     con.execute("UPDATE agent_commands SET payload_json='{}' WHERE id=?",(command_id,))
                 if status == "succeeded":
@@ -2693,6 +2738,10 @@ def cleanup_storage() -> None:
         with con:
             con.execute("DELETE FROM login_guard WHERE expires<=?", (time.time(),))
             expire_lifecycle_commands(con)
+            con.execute("""UPDATE agent_commands SET status='failed',completed_at=?,result_json='{"error":"检测已过期"}'
+                WHERE command_type='diag_ping' AND status IN ('pending','running')
+                AND CAST(strftime('%s',created_at) AS INTEGER)<?""",(utcnow(),int(time.time())-150))
+            con.execute("DELETE FROM diag_live WHERE stamp<? OR a IN (SELECT id FROM node_instances WHERE NOT bound)",(int(time.time())-3600,))
             con.execute("""UPDATE agent_commands SET status='failed',result_json=?,completed_at=?
                 WHERE status IN ('pending','running') AND julianday(created_at)<julianday('now','-7 days')""",
                 (json.dumps({"error":"command expired after 7 days"}),utcnow()))

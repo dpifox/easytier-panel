@@ -5,9 +5,11 @@ cd "$ROOT"
 python3 -m compileall -q app agent tests scripts
 node --check app/static/app.js
 node --check app/static/portmap.js
+node --check app/static/diagnostics.js
 node --check app/static/operations.js
 node --check app/static/qr.js
 node --check tests/control_browser.js
+node --check tests/diagnostics_browser.js
 node --check tests/operations_test.js
 node --check tests/config_builder_test.js
 node tests/sorting_test.js
@@ -21,6 +23,7 @@ python3 tests/verification_test.py
 python3 tests/retention_test.py
 python3 tests/session_team_test.py
 python3 tests/mapping_test.py
+python3 tests/diagnostics_test.py
 python3 tests/communication_test.py
 python3 tests/upgrade_policy_test.py
 python3 tests/upgrade_test.py
