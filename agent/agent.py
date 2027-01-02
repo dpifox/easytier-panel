@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0,str(Path(__file__).resolve().with_name("ws.zip")))
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 INSTALL_URL = SERVER_URL = os.environ.get("ET_PANEL_URL", "").rstrip("/")
 PAIRING_CODE = os.environ.get("ET_PANEL_PAIRING_CODE", "")
 STATE_DIR = Path(os.environ.get("ET_AGENT_STATE_DIR", "/opt/easytier-agent/state"))
@@ -213,6 +213,7 @@ def start_core(proc: subprocess.Popen | None) -> subprocess.Popen:
 
 
 def stop_core(proc: subprocess.Popen | None) -> None:
+    if MAPPER:MAPPER.invalidate()
     if not core_is_running(proc):
         return
     assert proc is not None
@@ -1314,6 +1315,7 @@ def send_heartbeat(token: str, proc: subprocess.Popen | None) -> subprocess.Pope
         "hostname":hostname(),"os":sys.platform,"agent_version":VERSION,
         "core_version":core_version(),"cli_version":cli_version(),"core_running":running,
         "instances":reports,
+        **({"mapping_v1":True,"mapping":MAPPER.out} if MAPPER else {}),
     })
     if LINK:
         for k in due:LINK.sample[k]=now
@@ -1332,7 +1334,9 @@ def send_heartbeat(token: str, proc: subprocess.Popen | None) -> subprocess.Pope
                     handle.truncate()
         except OSError as exc:
             log(f"Log cleanup failed: {exc}")
-    return reconcile_quota(proc,response.get("quota"))
+    proc = reconcile_quota(proc,response.get("quota"))
+    if MAPPER:MAPPER.sync(response.get("mapping"),proc,now)
+    return proc
 
 
 def poll_command(token: str) -> dict | None:
@@ -1560,6 +1564,13 @@ def main() -> int:
         except Exception as exc: log(f"Initial Core start failed: {exc}")
     else:
         log("No managed instances yet; waiting for configuration deployment")
+    global MAPPER
+    try:
+        MAPPER=Forwarder()
+        MAPPER.start()
+    except (OSError,ValueError,RuntimeError) as exc:
+        MAPPER=None
+        log(f"Port mapping unavailable: {exc}")
     LINK=Channel(token)
     LINK.update(communication)
     last_poll=0.0
@@ -1645,8 +1656,614 @@ def main() -> int:
         if LINK.wake and command:continue
         LINK.wait(0.5)
     if LINK.ws: LINK.disconnect()
+    if MAPPER:MAPPER.shutdown()
     stop_core(proc)
     return 0
+
+
+
+
+
+# Forwarding is embedded here so both legacy supervisors can upgrade a single agent.py.
+# The panel never carries service traffic. No listener is recovered from disk alone.
+import asyncio
+import collections
+import datetime as _datetime
+import threading
+
+MAPPER = None
+_MAP_FIELDS = ('up','down','month_up','month_down','day_up','day_down','peak','accepted','denied')
+_MAP_LANS = tuple(map(ipaddress.ip_network, ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')))
+
+
+def mapping_interfaces():
+    """Only up interfaces. On Windows require strong host receive and send."""
+    found = {}
+    if os.name == 'nt':
+        # This command is constant. Never embed panel data in PowerShell.
+        command = r"""
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+$ifs = Get-NetIPInterface -AddressFamily IPv4 -ErrorAction Stop
+$ips = Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred -ErrorAction Stop
+$out = foreach ($row in $ips) {
+ $iface = $ifs | Where-Object { $_.InterfaceIndex -eq $row.InterfaceIndex }
+ if ($iface.ConnectionState -eq 'Connected' -and $iface.WeakHostReceive -eq 'Disabled' -and $iface.WeakHostSend -eq 'Disabled') {
+   [pscustomobject]@{ip=$row.IPAddress;name=$row.InterfaceAlias;index=$row.InterfaceIndex}
+ }
+}
+ConvertTo-Json -Compress -InputObject @($out)
+"""
+        exe = Path(os.environ.get("SystemRoot",r"C:\Windows"))/"System32/WindowsPowerShell/v1.0/powershell.exe"
+        proc = subprocess.run([str(exe),'-NoProfile','-NonInteractive','-Command',command],
+                              capture_output=True,timeout=9,check=True)
+        for row in json.loads(proc.stdout.decode('utf-8-sig')):
+            found[row['ip']] = (row['name'],int(row['index']))
+    else:
+        # iproute2 is already used by the managed gateway.
+        proc = subprocess.run([system_binary('ip'),'-j','-4','address','show','up'],
+                              capture_output=True,timeout=3,check=True)
+        for row in json.loads(proc.stdout):
+            for item in row.get('addr_info',[]):
+                if item['family']=='inet':
+                    found[item['local']] = (row['ifname'],row['ifindex'])
+    return found
+
+
+def map_socket(proto, addr, interface, outgoing=False):
+    sock=socket.socket(socket.AF_INET,socket.SOCK_STREAM if proto=='tcp' else socket.SOCK_DGRAM)
+    try:
+        sock.setblocking(False)
+        if os.name=='nt':
+            if not outgoing:
+                sock.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+            elif interface:
+                sock.setsockopt(socket.IPPROTO_IP,31,socket.htonl(interface[1]))  # IP_UNICAST_IF
+        else:
+            if interface:
+                sock.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,interface[0].encode()+b'\0')
+            if proto=='tcp' and not outgoing:
+                sock.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        if addr:
+            sock.bind(addr)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def map_today():
+    return _datetime.datetime.now(_datetime.timezone.utc).date().isoformat()
+
+
+def map_period(meter):
+    today=map_today()
+    if meter.get('day')!=today:
+        if meter.get('day','')[:7]!=today[:7]:
+            meter['month_up']=meter['month_down']=0
+        meter['day_up']=meter['day_down']=0
+        meter['day']=today
+
+
+def map_acl(acl,source,dest,proto,port):
+    if not acl.get('enabled'):return True
+    for rule in acl['rules']:
+        if not rule['enabled'] or rule['proto'] not in ('any',proto):continue
+        if rule['src'] and source not in ipaddress.ip_network(rule['src']):continue
+        if rule['dst'] and dest not in ipaddress.ip_network(rule['dst']):continue
+        if rule['ports']:
+            spans=[list(map(int,p.split('-'))) for p in rule['ports'].split(',')]
+            if not any(s[0]<=port<=s[-1] for s in spans):continue
+        return rule['action']=='allow'
+    return acl['default']=='allow'
+
+
+class ForwardRule:
+    """One rule owns all of its listeners, sessions and aggregate rate limits."""
+    def __init__(self,engine,rule,network,identity,meter):
+        self.engine,self.rule,self.net,self.identity=engine,rule,network,identity
+        self.meter=meter
+        self.closed=False
+        self.ready=False
+        self.listeners=[]
+        self.tasks=set()
+        self.sessions={}
+        self.flows={}
+        self.opened=collections.deque()
+        self.next_send={'up':0.,'down':0.}
+        self.reserved=0
+        self.nets=[ipaddress.ip_network(s) for s in rule['sources']]
+        self.outside=[ipaddress.ip_network(s) for s in rule['outside']]
+        self.network=ipaddress.ip_network(network['cidr'])
+
+    def spawn(self,coro):
+        task=asyncio.create_task(coro)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task
+
+    def note(self,source,action):
+        self.engine.note(self.rule['id'],source,action)
+
+    def check_target(self,s):
+        a=ipaddress.IPv4Address(s)
+        kind=self.rule['kind']
+        if (a.is_unspecified or a.is_link_local or a.is_multicast or a.is_reserved or int(a)<2**24 or
+            s in ('100.100.100.200','168.63.129.16','192.0.0.192')):
+            raise ValueError('禁止访问保留地址或元数据地址')
+        if kind!='local' and (s in self.engine.ips or a.is_loopback):
+            raise ValueError('本机目标必须单独授权并使用回环地址')
+        if kind!='virtual' and any(a in block for block in self.engine.overlays):
+            raise ValueError('虚拟节点请使用虚拟目标类型')
+        if not {'local':a.is_loopback,'virtual':a in self.network,
+                'lan':any(a in block for block in _MAP_LANS),'external':a.is_global}.get(kind):
+            raise ValueError('目标地址与授权范围不一致')
+        if kind!='local' and self.rule['target'].lower()==self.engine.panel:
+            raise ValueError('禁止转发到面板自身')
+        return s
+
+    async def resolve(self):
+        target=self.rule['target']
+        try: literal=ipaddress.IPv4Address(target)
+        except ValueError:
+            # Recheck every resolved address. Connect to the checked numeric IP only.
+            answers=await asyncio.get_running_loop().getaddrinfo(target,None,family=socket.AF_INET,type=socket.SOCK_STREAM)
+            addresses=[self.check_target(a[4][0]) for a in answers]
+            if not addresses:raise ValueError('域名无有效 IPv4')
+            return addresses[0]
+        return self.check_target(str(literal))
+
+    def limits(self):
+        map_period(self.meter)
+        if self.rule['quota_mib']:
+            return max(0,self.rule['quota_mib']*1048576-self.meter['month_up']-self.meter['month_down']-self.reserved)
+        return 2**62
+
+    def begin(self,key,addr,proto,port,scope):
+        f=self.rule
+        if self.closed or not self.engine.healthy():return False
+        src=ipaddress.IPv4Address(addr[0])
+        allow=self.outside if scope=='public' else self.nets
+        ok=not allow or any(src in block for block in allow)
+        if scope=='vpn':
+            ok=ok and src in self.network and map_acl(self.net['acl'],src,ipaddress.ip_address(f['ip']),proto,port)
+        elif scope=='local':
+            ok=ok and src.is_loopback
+        elif scope=='lan':
+            ok=ok and bool(allow) and any(src in block for block in _MAP_LANS)
+        elif scope=='public':
+            ok=ok and not any(src in block for block in self.engine.overlays)
+        else:ok=False
+        now=time.monotonic()
+        while self.opened and self.opened[0]<now-60:self.opened.popleft()
+        if (not ok or len(self.sessions)>=f['connections'] or self.engine.active>=self.engine.maximum
+                or len(self.opened)>=f['opens'] or not self.limits()):
+            self.meter['denied']+=1
+            self.note(addr[0],'来源拒绝' if not ok else '超过连接或流量限制')
+            return False
+        self.opened.append(now)
+        self.sessions[key]=f'{proto} {addr[0]}:{addr[1]} → {port}'
+        self.meter['peak']=max(self.meter['peak'],len(self.sessions))
+        self.meter['accepted']+=1
+        self.engine.active+=1
+        self.note(addr[0],f'{scope} {proto} {port}')
+        return True
+
+    def end(self,key):
+        if self.sessions.pop(key,None) is not None:self.engine.active-=1
+
+    async def remote(self,proto,offset):
+        f=self.rule
+        remote=await self.resolve()
+        port=f['dest']+offset
+        if (proto,remote,port) in self.engine.endpoints or port in self.engine.control_ports and f['kind']!='external':
+            raise ValueError('禁止循环转发或访问管理端口')
+        virtual=f['kind']=='virtual'
+        if virtual and not map_acl(self.net['acl'],ipaddress.ip_address(f['ip']),ipaddress.ip_address(remote),proto,port):
+            raise ValueError('目标被网络 ACL 拒绝')
+        sock=map_socket(proto,(f['ip'],0) if virtual else None,self.engine.ips[f['ip']] if virtual else None,True)
+        try:
+            await asyncio.get_running_loop().sock_connect(sock,(remote,port))
+            return sock
+        except BaseException:
+            sock.close()
+            raise
+
+    async def send(self,way,data,send,datagram=False):
+        # Reserve bytes before awaiting I/O so concurrent sessions cannot overspend.
+        size=min(len(data),self.limits())
+        if not size or datagram and size<len(data):return False
+        self.reserved+=size
+        try:
+            rate=self.rule[way+'_kib']*1024
+            if rate:
+                now=time.monotonic()
+                slot=max(now,self.next_send[way])
+                self.next_send[way]=slot+size/rate
+                if slot>now:await asyncio.sleep(slot-now)
+            if self.closed or not self.engine.healthy():return False
+            await send(data[:size])
+            map_period(self.meter)
+            for prefix in ('','month_','day_'):self.meter[prefix+way]+=size
+            return size==len(data) and (not self.rule['quota_mib'] or self.meter['month_up']+self.meter['month_down'] < self.rule['quota_mib']*1048576)
+        finally:
+            self.reserved-=size
+
+    def error(self,exc):
+        message=str(exc)[:120] or type(exc).__name__
+        self.engine.errors[self.rule['id']]=message
+        self.note('','连接异常 '+message)
+
+    async def tcp(self,reader,writer,port,scope,off):
+        key=asyncio.current_task()
+        addr=writer.get_extra_info('peername')
+        upstream=None
+        pumps=[]
+        try:
+            if not addr or not self.begin(key,addr,'tcp',port,scope):return
+            async with asyncio.timeout(self.rule['timeout']):
+                sock=await self.remote('tcp',off)
+                try: incoming,upstream=await asyncio.open_connection(sock=sock)
+                except BaseException:
+                    sock.close()
+                    raise
+            self.engine.errors.pop(self.rule['id'],None)
+            async def pump(src,dst,direction):
+                async def write(buf):
+                    dst.write(buf)
+                    await dst.drain()
+                cap=self.rule[direction+'_kib']*1024
+                chunk=min(65536,cap or 65536)
+                while not self.closed:
+                    buf=await src.read(chunk)
+                    if not buf:
+                        if dst.can_write_eof():dst.write_eof()
+                        return
+                    idle.reschedule(asyncio.get_running_loop().time()+self.rule['idle'])
+                    if not await self.send(direction,buf,write):
+                        writer.close()
+                        upstream.close()
+                        return
+                    idle.reschedule(asyncio.get_running_loop().time()+self.rule['idle'])
+            async with asyncio.timeout(self.rule['idle']) as idle:
+                pumps=[asyncio.create_task(pump(reader,upstream,'up')),asyncio.create_task(pump(incoming,writer,'down'))]
+                await asyncio.gather(*pumps)
+        except TimeoutError:
+            if upstream is None:self.error(ValueError('目标连接超时'))
+        except (ValueError,OSError,KeyError,RuntimeError) as exc:self.error(exc)
+        finally:
+            for t in pumps:t.cancel()
+            writer.close()
+            if upstream:upstream.close()
+            self.end(key)
+
+    def datagram(self,transport,buf,addr,port,scope,off):
+        key=(transport,addr)
+        if self.closed or not self.ready or not buf:return
+        if key not in self.flows:
+            if not self.begin(key,addr,'udp',port,scope):return
+            self.flows[key]=asyncio.Queue(8)
+            self.spawn(self.udp(key,off))
+        q=self.flows[key]
+        if not q.full() and self.engine.queued+len(buf)<=8*1048576:
+            self.engine.queued+=len(buf)
+            q.put_nowait(buf)
+
+    async def udp(self,key,off):
+        transport,addr=key
+        q=self.flows[key]
+        sock=None
+        loop=asyncio.get_running_loop()
+        tasks=[]
+        try:
+            sock=await asyncio.wait_for(self.remote('udp',off),self.rule['timeout'])
+            async def forward(b):await loop.sock_sendall(sock,b)
+            async def reply(b):transport.sendto(b,addr)
+            async def pump(up):
+                while not self.closed:
+                    data=await q.get() if up else await loop.sock_recv(sock,65535)
+                    if up:self.engine.queued-=len(data)
+                    else:self.engine.errors.pop(self.rule['id'],None)
+                    idle.reschedule(loop.time()+self.rule['idle'])
+                    if not await self.send('up' if up else 'down',data,forward if up else reply,True):return
+            async with asyncio.timeout(self.rule['idle']) as idle:
+                tasks=[asyncio.create_task(pump(True)),asyncio.create_task(pump(False))]
+                done,_=await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
+                for task in done:task.result()
+        except TimeoutError:pass
+        except (OSError,ValueError,KeyError,RuntimeError) as exc:self.error(exc)
+        finally:
+            for task in tasks:task.cancel()
+            if tasks:await asyncio.gather(*tasks,return_exceptions=True)
+            self.flows.pop(key,None)
+            while not q.empty():self.engine.queued-=len(q.get_nowait())
+            self.end(key)
+            if sock:sock.close()
+
+    def endpoints(self):
+        f=self.rule
+        for off in range(f['count']):
+            for proto in (('tcp','udp') if f['proto']=='both' else (f['proto'],)):
+                if f['scope'] in ('vpn','both'):yield proto,f['ip'],f['port']+off,'vpn',off
+                if f['scope'] in ('public','both'):yield proto,f['bind'],f['outer']+off,'public',off
+                if f['scope'] in ('local','lan'):yield proto,f['bind'] or '127.0.0.1',f['port']+off,f['scope'],off
+
+    async def listen(self,proto,addr,port,scope,off):
+        if port in self.engine.control_ports:raise ValueError('管理端口不可用于监听')
+        nic=None if scope=='local' else self.engine.ips[addr]
+        if scope in ('public','lan') and (nic==self.engine.ips[self.rule['ip']] or
+                any(ipaddress.ip_address(addr) in net for net in self.engine.overlays)):
+            raise ValueError('物理网卡与虚拟网络冲突')
+        if addr=='0.0.0.0':raise ValueError('禁止通配监听')
+        sock=map_socket(proto,(addr,port),nic)
+        try:
+            if proto=='tcp':
+                def accept(r,w):
+                    if self.closed or not self.ready:w.close()
+                    else:self.spawn(self.tcp(r,w,port,scope,off))
+                listener=await asyncio.start_server(accept,sock=sock,backlog=64)
+            else:
+                rule=self
+                class Receiver(asyncio.DatagramProtocol):
+                    def connection_made(self,t):self.transport=t
+                    def datagram_received(self,data,peer):
+                        rule.datagram(self.transport,data,peer,port,scope,off)
+                listener,_=await asyncio.get_running_loop().create_datagram_endpoint(Receiver,sock=sock)
+            self.listeners.append(listener)
+        except BaseException:
+            sock.close()
+            raise
+
+    async def close(self):
+        self.closed=True
+        for listener in self.listeners:listener.close()
+        jobs=list(self.tasks)
+        for task in jobs:task.cancel()
+        if jobs:await asyncio.gather(*jobs,return_exceptions=True)
+        # A task cancelled before its first step cannot run its finally block.
+        self.engine.active-=len(self.sessions)
+        self.sessions.clear()
+        for q in self.flows.values():
+            while not q.empty(): self.engine.queued-=len(q.get_nowait())
+        self.flows.clear()
+
+
+
+class Forwarder:
+    """Single event loop for all mappings. The Agent control thread exchanges snapshots only."""
+    def __init__(self):
+        self.live={}
+        self.meters={}
+        self.events={}
+        self.errors={}
+        self.probes={}
+        self.rates={}
+        self.endpoints=set()
+        self.ips={}
+        self.overlays=[]
+        self.control_ports=set()
+        self.panel=''
+        self.active=self.queued=0
+        self.maximum=256
+        self.deadline=0
+        self.proc=None
+        self.plan={}
+        self.out={'interfaces':[],'rules':[]}
+        self.mailbox=None
+        self.loop=None
+        self.stopping=False
+        self.invalid=True
+        self.saved=None
+        self.checkpoint=STATE_DIR/'mapping-counters.json'
+        if self.checkpoint.is_file():
+            self.meters=json.loads(self.checkpoint.read_text())
+            if not isinstance(self.meters,dict):raise ValueError('映射计数文件异常')
+
+    def healthy(self):
+        return not self.invalid and not self.stopping and time.monotonic()<self.deadline and core_is_running(self.proc)
+
+    def sync(self,plan,proc,sent):
+        # Coalesce snapshots. Never extend a lease with time spent waiting for a response.
+        self.mailbox=(plan or {},proc,sent)
+        if not plan or plan.get('error'): self.invalidate()
+
+    def invalidate(self):
+        self.invalid=True
+        self.mailbox=None
+        if self.loop and self.loop.is_running():
+            try:self.loop.call_soon_threadsafe(self.abort)
+            except RuntimeError:pass
+
+    def abort(self):
+        for rule in self.live.values():
+            rule.closed=True
+            for listener in rule.listeners:listener.close()
+            for task in list(rule.tasks):task.cancel()
+
+    def note(self,rid,source,action):
+        # One small ring per rule. Never collect payloads.
+        buf=self.events.setdefault(rid,collections.deque(maxlen=12))
+        if buf and buf[-1]['source']==source and buf[-1]['action']==action and time.time()-buf[-1]['at']<5:return
+        buf.append(dict(id=secrets.token_hex(10),source=source,action=action,at=int(time.time())))
+
+    def save(self):
+        data=json.dumps(self.meters,separators=(',',':')).encode()
+        if self.saved!=data and (self.meters or self.checkpoint.exists()):
+            atomic_write_bytes(self.checkpoint,data)
+            self.saved=data
+
+    def merge(self,r):
+        rid=r['id']
+        m=self.meters.setdefault(rid,dict.fromkeys(_MAP_FIELDS,0))
+        map_period(m)
+        other=dict(r['meters'])
+        map_period(other)
+        for k in _MAP_FIELDS:m[k]=max(m.get(k,0),other.get(k,0))
+        return m
+
+    async def probe(self,rule,key):
+        rid=rule.rule['id']
+        result='检测中'
+        self.probes[rid]=('',result)
+        try:
+            proto='udp' if rule.rule['proto']=='udp' else 'tcp'
+            async with asyncio.timeout(rule.rule['timeout']):
+                sock=await rule.remote(proto,0)
+                sock.close()
+            result='TCP 连接成功' if proto=='tcp' else 'UDP 路由有效，未验证服务响应'
+            self.errors.pop(rid,None)
+        except (OSError,ValueError,KeyError,TimeoutError) as exc:
+            result='检测失败 '+(str(exc) or '超时')[:90]
+            self.errors[rid]=result
+        self.probes[rid]=(key,result)
+        self.note(rid,'',result)
+
+    def check_binding(self,r,net,cache):
+        if not re.fullmatch('[a-fA-F0-9-]{36}',r['iid']):raise ValueError('实例无效')
+        path=CONFIG_DIR/(r['iid']+'.toml')
+        if path not in cache:cache[path]=tomllib.loads(path.read_text())
+        cfg=cache[path]
+        flags=cfg.get('flags',{})
+        if (flags.get('no_tun') or cfg.get('dhcp') or cfg.get('ipv4','').split('/')[0]!=net['ip']
+                or flags.get('dev_name')!=net['dev'] or net['dev'] in ('lo','lo0')
+                or self.ips.get(net['ip'],('',))[0]!=net['dev']):
+            raise ValueError('等待本实例 TUN 地址和网卡就绪')
+        if r.get('bind') and r['bind'] not in self.ips: raise ValueError('物理地址不可用')
+        return (self.ips[net['ip']],self.ips.get(r.get('bind')))
+
+    async def drop(self,rid):
+        old=self.live.pop(rid,None)
+        if old:
+            await old.close()
+            self.note(rid,'','已关闭入口和会话')
+
+    async def reconcile(self):
+        plan=self.plan
+        rules=plan.get('rules',[])
+        desired={}
+        config_cache={}
+        stats={}
+        self.maximum=plan.get('connections',256)
+        self.control_ports=set(plan.get('protected',[]))|{int(RPC_PORTAL.rsplit(':',1)[1])}
+        self.panel=plan.get('panel','')
+        self.overlays=[ipaddress.ip_network(x) for x in plan.get('overlays',[])]
+        self.endpoints=set()
+        for f in rules:
+            rid=f['id']
+            meter=self.merge(f)
+            state='running'
+            reason=f.get('pause','')
+            if reason:state='paused'
+            elif not self.healthy():state,reason='paused','心跳授权过期或 Core 未运行'
+            elif f['quota_mib'] and meter['month_up']+meter['month_down']>=f['quota_mib']*1048576:
+                state,reason='quota','本月配额用尽'
+            else:
+                try:
+                    net=plan['networks'][f['iid']]
+                    binding=self.check_binding(f,net,config_cache)
+                    signature=({k:v for k,v in f.items() if k not in ('probe','meters')},net,binding,
+                               self.control_ports,self.panel,self.overlays)
+                    item=ForwardRule(self,f,net,signature,meter)
+                    self.endpoints.update((p,a,n) for p,a,n,_,_ in item.endpoints())
+                    desired[rid]=item
+                except (OSError,ValueError,KeyError,TypeError) as exc:
+                    state,reason='error',str(exc)[:160]
+            stats[rid]=dict(id=rid,state=state,error=reason,revision=plan.get('revision',0))
+        for rid,old in list(self.live.items()):
+            if rid not in desired or old.closed or old.identity!=desired[rid].identity:
+                await self.drop(rid)
+                self.errors.pop(rid,None)
+                self.probes.pop(rid,None)
+        for rid,item in desired.items():
+            if rid not in self.live:
+                try:
+                    if not self.healthy():raise ValueError('授权已过期')
+                    for args in item.endpoints():await item.listen(*args)
+                    item.ready=True
+                    self.live[rid]=item
+                    self.note(rid,'','已应用监听')
+                except (OSError,KeyError,RuntimeError,ValueError) as exc:
+                    await item.close()
+                    stats[rid].update(state='error',error=str(exc)[:160])
+                    continue
+            live=self.live[rid]
+            key=item.rule.get('probe','')
+            prev=self.probes.get(rid)
+            if key and (not prev or prev[0] and prev[0]!=key):live.spawn(self.probe(live,key))
+        now=time.monotonic()
+        for rid,row in stats.items():
+            m=self.meters[rid]
+            row.update(m)
+            live=self.live.get(rid)
+            prev=self.rates.get(rid,(now,dict(m),{}))
+            if now-prev[0]>=1:
+                rates={k+'_rate':int((m[k]-prev[1][k])/(now-prev[0])) for k in ('up','down')}
+                self.rates[rid]=(now,dict(m),rates)
+            else:
+                self.rates[rid]=prev
+            row.update(self.rates[rid][2])
+            probe,test=self.probes.get(rid,('',''))
+            row.update(active=len(live.sessions) if live else 0,
+                       clients=list(live.sessions.values())[:20] if live else [],
+                       events=list(self.events.get(rid,())),probe=probe,test=test,
+                       last_error=self.errors.get(rid,''))
+        self.out=dict(interfaces=[a for a in self.ips if not a.startswith('127.') and not any(
+            ipaddress.ip_address(a) in block for block in self.overlays)][:64],rules=list(stats.values()))
+        if 'revision' in plan:
+            for collection in (self.meters,self.probes,self.errors,self.events,self.rates):
+                for key in set(collection)-stats.keys():collection.pop(key,None)
+
+    async def run(self):
+        self.loop=asyncio.get_running_loop()
+        last_scan=last_save=0
+        scan=None
+        try:
+            while not self.stopping:
+                try:
+                    msg=self.mailbox
+                    if msg is not None:
+                        self.mailbox=None
+                        self.plan,self.proc,sent=msg
+                        self.deadline=sent+min(390,self.plan.get('ttl',0))
+                        self.invalid=False
+                    now=time.monotonic()
+                    if not self.healthy() and self.live:self.abort()
+                    if self.plan.get('enabled'):
+                        if scan and scan.done():
+                            try:self.ips=scan.result()
+                            except Exception:self.ips={}
+                            scan=None
+                        if not scan and now-last_scan>=(5 if os.name=='nt' else 2):
+                            last_scan=now
+                            scan=asyncio.create_task(asyncio.to_thread(mapping_interfaces))
+                    else:
+                        self.ips={}
+                        if scan:
+                            if scan.done() and not scan.cancelled():scan.exception()
+                            scan.cancel()
+                            scan=None
+                    if msg or self.plan.get('rules') or self.live or self.plan.get('enabled') and self.ips:await self.reconcile()
+                    if now-last_save>5:
+                        self.save()
+                        last_save=now
+                except Exception as exc:
+                    self.abort()
+                    self.invalid=True
+                    log('Port mapping paused: '+str(exc)[:150])
+                await asyncio.sleep(.5)
+        finally:
+            if scan:scan.cancel()
+            for rid in list(self.live):await self.drop(rid)
+            self.save()
+
+    def start(self):
+        self.worker=threading.Thread(target=asyncio.run,args=(self.run(),),name='port-mapping',daemon=True)
+        self.worker.start()
+
+    def shutdown(self):
+        self.stopping=True
+        self.invalidate()
+        self.worker.join(timeout=4)
+
 
 
 if __name__ == "__main__":
