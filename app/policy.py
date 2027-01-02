@@ -21,6 +21,7 @@ BOUNDS = {
     "audit_days": (180, 1, 3650), "audit_rows": (100000, 100, 1000000),
     "command_days": (30, 1, 3650), "command_rows": (50000, 100, 1000000),
     "revisions": (20, 1, 200),
+    "map_days": (7,1,365), "map_rows": (20000,100,500000),
     "quality_hours": (24, 1, 24), "peer_days": (0, 0, 3650),
     "panel_log_mb": (10, 1, 256),
     "upload_mb": (int(os.getenv("AGENT_PACKAGES_MAX_TOTAL_MB", "1024")), 100, 8192),
@@ -247,6 +248,10 @@ def prune(con, folder, backup_dir, cfg, runtime=None, trigger="manual"):
             n = con.execute(sql, params).rowcount
             counts[key] = counts.get(key,0)+n
             return n
+        cutoff=int(now.timestamp())-cfg["map_days"]*86400
+        for table in ("mapping_events","mapping_samples"):
+            delete("mapping",f"DELETE FROM {table} WHERE stamp<?",(cutoff,))
+            delete("mapping",f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} ORDER BY stamp DESC,rowid DESC LIMIT -1 OFFSET ?)",(cfg["map_rows"],))
         delete("quality","DELETE FROM link_history WHERE bucket<=?",(int(now.timestamp())-cfg["quality_hours"]*3600,))
         if cfg["peer_days"]:
             delete("peers","DELETE FROM peer_snapshots WHERE observed_at<?",
@@ -277,7 +282,7 @@ def prune(con, folder, backup_dir, cfg, runtime=None, trigger="manual"):
         # Under storage pressure discard old samples first, then completed jobs and audit history.
         ceiling = cfg["database_mb"]*MIB*cfg["cleanup_percent"]//100
         if db_used(con) >= ceiling:
-            for table,key,cond in (("traffic_samples","traffic","1"),("link_history","quality","1"),
+            for table,key,cond in (("mapping_events","mapping","1"),("mapping_samples","mapping","1"),("traffic_samples","traffic","1"),("link_history","quality","1"),
                                    ("agent_commands","command","status IN ('failed','succeeded')"),("audit_events","audit","1")):
                 order = {"link_history":"bucket","agent_commands":"completed_at"}.get(table,"rowid")
                 while db_used(con) > ceiling*0.9:

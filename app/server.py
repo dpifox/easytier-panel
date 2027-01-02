@@ -9,6 +9,7 @@ import zlib
 import os
 import subprocess
 import policy
+import portmap
 import control
 import copy
 import quality
@@ -69,7 +70,7 @@ def encode_logo(data):
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.0"
 NATIVE = os.getenv("ET_NATIVE")=="1"
 STOP = threading.Event()
 ROOT = Path(__file__).resolve().parent
@@ -84,7 +85,7 @@ PUBLIC_BASE_URL = (
 )
 BIND_ADDR = os.environ.get("BIND_ADDR", "127.0.0.1:8080")
 JWT_SECRET = os.environ.get("JWT_SECRET", "")
-TOKEN_TTL_HOURS = max(1, int(os.environ.get("TOKEN_TTL_HOURS", "12")))
+TOKEN_TTL_HOURS = max(1, int(access.config()["TOKEN_TTL_HOURS"]))
 MAX_BODY = 110 * 1024 * 1024
 MAX_PACKAGE = 100 * 1024 * 1024
 ROLES = ("owner", "admin", "operator", "viewer")
@@ -153,7 +154,7 @@ def verify_token(token: str) -> dict | None:
         if not hmac.compare_digest(expected, b64udata(signature)):
             return None
         claims = json.loads(b64udata(payload))
-        if int(claims.get("exp", 0)) < int(time.time()):
+        if int(claims.get("exp", 0)) <= int(time.time()):
             return None
         if not claims.get("sub"):
             return None
@@ -332,6 +333,7 @@ def init_db() -> None:
       BEGIN SELECT RAISE(ABORT,'节点正在升级，请稍后重试'); END;""")
     policy.migrate(con)
     control.migrate(con)
+    portmap.migrate(con)
     RUNTIME.limit = policy.settings(con)["managed_mb"] * policy.MIB
     # Backward-compatible schema upgrades for databases created by v0.6.0.
     upgrades = {
@@ -741,6 +743,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if path.startswith("/agent/v1/"):
                     self.agent_api(con, path, method); return
                 user_id, user = self.current_user(con)
+                if path == "/api/mappings":
+                    return self.api_mappings(con,user_id,method,query)
                 if path == "/api/quality" and method=="GET":
                     team=self.require_team_role(con,user_id,ROLES)
                     con.execute("BEGIN")
@@ -816,7 +820,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.api_change_password(con, user_id); return
                 if path == "/api/agent-packages":
                     self.api_packages(con, user_id, method); return
-                if path in ("/api/system/security", "/api/system/security/unblock", "/api/system/security/preview"):
+                if path in ("/api/system/security", "/api/system/security/unblock", "/api/system/security/preview","/api/system/security/logout-all"):
                     self.api_security(con, user_id, path, method); return
                 if path == "/api/system/access":
                     self.api_access(con,user_id,method); return
@@ -949,12 +953,47 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise ApiError(409, "登录规则已更改，请刷新登录页")
         self.send_json(status, result)
 
+    def api_mappings(self,con,user_id,method,query):
+        team=self.require_team_role(con,user_id,ROLES if method=="GET" else ("owner","admin"))
+        if method=="GET":
+            con.execute("BEGIN")
+            detail=query.get("id",[""])[0]
+            if detail and not has_role(con,user_id,team,("owner","admin")):
+                raise ApiError(403,"仅管理员可查看访问日志")
+            return self.send_json(200,portmap.view(con,team,detail,query.get("summary")==["1"],
+                has_role(con,user_id,team,("owner","admin"))))
+        if method!="POST": raise ApiError(405,"Method not allowed")
+        body=self.json_body(256*1024)
+        try:
+            with con:
+                con.execute("BEGIN IMMEDIATE")
+                self.current_user(con)
+                result=portmap.change(con,team,body,has_role(con,user_id,team,("owner",)),utcnow(),
+                    int(BIND_ADDR.rsplit(":",1)[1]), PUBLIC_BASE_URL)
+                audit(con,team,user_id,body["op"],"port_mapping",body["machine_id"],result)
+        except PermissionError as exc: raise ApiError(403,str(exc))
+        except portmap.Conflict as exc: raise ApiError(409,str(exc))
+        except ValueError as exc: raise ApiError(400,str(exc))
+        except (KeyError,TypeError,AttributeError,OverflowError): raise ApiError(400,"映射参数格式不正确")
+        self.send_json(200,result)
+
     def api_security(self, con, user_id, path, method):
-        global SECURITY
+        global SECURITY, TOKEN_TTL_HOURS
         team = self.require_team_role(con, user_id, ("owner","admin"))
         owner = has_role(con,user_id,team,("owner",))
         if not owner and path != "/api/system/security":
             raise ApiError(403, "仅 Owner 可管理来源限制和封禁")
+        if path.endswith("/logout-all"):
+            if method!="POST": raise ApiError(405,"Method not allowed")
+            if self.json_body(256).get("confirm") is not True:
+                raise ApiError(400,"请确认强制登出所有用户")
+            with con:
+                con.execute("BEGIN IMMEDIATE")
+                self.current_user(con)
+                n=con.execute("""UPDATE users SET token_version=token_version+1
+                              WHERE id IN (SELECT user_id FROM team_members WHERE team_id=?)""",(team,)).rowcount
+                audit(con,team,user_id,"logout_all","security",detail={"accounts":n})
+            return self.send_json(200,{"revoked":n})
         if path.endswith("/unblock"):
             if method != "POST":
                 raise ApiError(405, "Method not allowed")
@@ -974,6 +1013,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             before = SECURITY
             body = self.json_body(16384)
             proof = body.pop("turnstile_token", None)
+            ttl = None
+            if "ttl" in body:
+                if not owner: raise ApiError(403,"仅 Owner 可设置登录有效期")
+                ttl = body.pop("ttl")
+                if type(ttl) is not int or not 1 <= ttl <= 720:
+                    raise ApiError(400,"单次登录有效期为 1 至 720 个整小时")
             try:
                 settings = login_security.Settings.update(before,body,owner)
                 source = settings.identify(self.client_address[0], self.headers)
@@ -1006,13 +1051,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.send_json(200, {**source, "allowed": True})
                     return
                 self.client_ip = source["client_ip"]
-                access.write(access.path, settings.env)
+                changes = dict(settings.env)
+                if ttl is not None:
+                    changes["TOKEN_TTL_HOURS"] = str(ttl)
+                access.write(access.path, changes)
+                if ttl is not None:
+                    TOKEN_TTL_HOURS = ttl
                 SECURITY = settings
                 with LOGIN_GUARD.image_lock:
                     LOGIN_GUARD.images.clear()
                 with con:
                     audit(con, team, user_id, "settings", "security", detail={"ip": self.client_ip,
-                          "mode":settings.values["captcha_mode"],"provider":settings.values["captcha_provider"]})
+                          "ttl":TOKEN_TTL_HOURS,"mode":settings.values["captcha_mode"],"provider":settings.values["captcha_provider"]})
         elif method != "GET":
             raise ApiError(405, "Method not allowed")
         active = SECURITY
@@ -1021,7 +1071,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if owner:
             blocked = con.execute("SELECT ip,blocked_until FROM login_guard WHERE blocked_until>? ORDER BY blocked_until DESC LIMIT 100",
                                   (time.time(),)).fetchall()
-            response.update(settings=active.values,blocked=[dict(row) for row in blocked],
+            response.update(ttl=TOKEN_TTL_HOURS,settings=active.values,blocked=[dict(row) for row in blocked],
                             **active.identify(self.client_address[0], self.headers))
         else:
             visible = login_security.ADMIN_FIELDS | login_security.ADMIN_READ_ONLY
@@ -2172,6 +2222,7 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
         last = policy.read(con,"last_cleanup")
         row_counts = {table:con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in
             ("traffic_samples","link_history","peer_snapshots","audit_events","configs")}
+        row_counts["mapping"] = con.execute("SELECT (SELECT COUNT(*) FROM mapping_events)+(SELECT COUNT(*) FROM mapping_samples)").fetchone()[0]
         row_counts["commands"] = con.execute("SELECT COUNT(*) FROM agent_commands WHERE status IN ('failed','succeeded')").fetchone()[0]
         row_counts["active_commands"] = con.execute("SELECT COUNT(*) FROM agent_commands WHERE status IN ('pending','running')").fetchone()[0]
         self.send_json(200, {
@@ -2265,6 +2316,8 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
             password = str(body.get("password", ""))
             new_role = str(body.get("role", "viewer"))
             if not re.fullmatch(r"(?:[a-z0-9_][a-z0-9_.-]{2,63}|[^\s@]+@[^\s@]+\.[^\s@]+)",email): raise ApiError(400,"用户名或邮箱格式无效")
+            if len(display)>80 or len(email)>254 or not isinstance(body.get("password"),str):
+                raise ApiError(400,"请检查名称、登录账号与密码格式")
             if len(password)<12: raise ApiError(400,"初始密码至少 12 位")
             if new_role not in ("admin","operator","viewer") or (new_role=="admin" and role!="owner"):
                 raise ApiError(403,"只能创建 admin/operator/viewer；只有 Owner 可创建 Admin")
@@ -2388,6 +2441,10 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
                 paired = con.execute("UPDATE machines SET agent_token_hash=?,can_retire=0,can_upgrade=0,transport='',agent_url='',last_seen_at=NULL,core_version='',cli_version='',core_running=0,pairing_code_hash=NULL,pairing_expires_at=NULL,hostname=CASE WHEN ?='' THEN hostname ELSE ? END,os=CASE WHEN ?='' THEN os ELSE ? END,agent_version=? WHERE id=? AND pairing_code_hash=?",(hashlib.sha256(agent_token.encode()).hexdigest(),str(body.get("hostname","")),str(body.get("hostname","")),str(body.get("os","")),str(body.get("os","")),str(body.get("agent_version","")),machine["id"],code_hash))
                 if paired.rowcount != 1:
                     raise ApiError(401, "配对码无效或已过期")
+                # A pairing code may move an existing machine to a different host.
+                # Keep rules and counters, revoke prior forwarding permissions.
+                con.execute("UPDATE mapping_nodes SET config='{}',inventory='[]',seen=0,revision=revision+1 WHERE mid=?",(machine['id'],))
+                con.execute("UPDATE mapping_rules SET probe='' WHERE mid=?",(machine['id'],))
             transport.invalidate()
             self.send_json(200,{"machine_id":machine["id"],"agent_token":agent_token,"poll_interval_seconds":transport.config(con,machine["team_id"])["poll"]}); return
         if path == "/agent/v1/heartbeat" and method == "POST":
@@ -2430,7 +2487,19 @@ INSTALL_ASSETS=''' + json.dumps(assets) + "\n" + files["node.py"].decode() + "ET
                 if detached:
                     blocked["detached"] = detached
             cfg = policy.settings(con)
-            self.send_json(200,{"status":"ok","communication":transport.config(con,machine["team_id"]),"quota":blocked,"log_mb":cfg["log_mb"] if cfg["auto"] else 0}); return
+            comm = transport.config(con,machine["team_id"])
+            response = {"status":"ok","communication":comm,"quota":blocked,"log_mb":cfg["log_mb"] if cfg["auto"] else 0}
+            if body.get("mapping_v1") is True:
+                try:
+                    with con:
+                        con.execute("BEGIN IMMEDIATE")
+                        machine=self.agent_machine(con)
+                        response["mapping"]=portmap.sync(con,machine,body.get("mapping"),blocked,comm,now,
+                            int(BIND_ADDR.rsplit(":",1)[1]), PUBLIC_BASE_URL)
+                except (ValueError,TypeError,KeyError,OverflowError,AttributeError) as exc:
+                    print("Mapping synchronization failed:",type(exc).__name__,flush=True)
+                    response["mapping"]={"rules":[],"error":True}
+            self.send_json(200,response); return
         if path == "/agent/v1/commands/next" and method == "GET":
             machine = self.agent_machine(con)
             with con:
