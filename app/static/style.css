@@ -330,3 +330,13 @@ dialog.wide td{white-space:normal;overflow-wrap:anywhere;max-width:270px}
 #challenge:not([hidden]){display:grid;gap:8px}
 #challenge .row{flex-wrap:wrap;gap:6px}
 #challenge .row img{max-width:100%;height:auto}
+
+/* Mapping filters share the panel's form controls. */
+.map-filters{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;align-items:end;margin-bottom:18px}
+.map-filters label,.map-filters .actions{margin:0;min-width:0}
+.map-filters input,.map-filters select,#mapForm [data-map]{min-width:0;max-width:100%}
+#mapForm [hidden]{display:none}
+#mapForm .check-item,#mapSettings .check-item{display:flex;align-items:center;gap:8px}
+#mapRows td{overflow-wrap:anywhere}
+@media(max-width:1080px) and (min-width:781px){header nav{min-width:0;overflow-x:auto}header nav a{white-space:nowrap;gap:5px;padding-inline:7px}}
+@media(max-width:780px){.map-filters{grid-template-columns:repeat(2,minmax(0,1fr))}header nav{overflow-x:auto}header nav a{min-width:46px;white-space:nowrap}}

@@ -53,7 +53,7 @@ function renderPackages() {
   const upload = canUpload ? `<details class="package-upload">
     <summary>上传自定义 Agent 包</summary>
     <form id="packageForm" class="form-grid">
-      <div class="field"><label for="packageVersion">包版本（与 manifest.json 一致）</label><input id="packageVersion" name="version" value="1.1.1" required></div>
+      <div class="field"><label for="packageVersion">包版本（与 manifest.json 一致）</label><input id="packageVersion" name="version" value="1.2.0" required></div>
       <div class="field"><label for="packageArch">目标架构</label><select id="packageArch" name="target">
         ${Object.entries(architectureNames).map(([target, label]) => `<option value="${target}">${label}</option>`).join('')}
       </select></div>
@@ -377,7 +377,7 @@ async function saveSecurity(f,v){
  const c=state.security.settings,cloud=v.captcha_provider==='turnstile'&&v.captcha_mode!=='off';
  v.captcha_after=v.captcha_mode==='auto'?Number(v.captcha_after):c.captcha_after;
  if(owner()){
-    for(const k of ['ban_after','window_minutes','ban_minutes'])v[k]=Number(v[k]);
+    for(const k of ['ban_after','window_minutes','ban_minutes','ttl'])v[k]=Number(v[k]);
     if((v.allow_ips.trim()!==c.allow_ips.split(',').join('\n')||v.trusted_proxies.trim()!==c.trusted_proxies.split(',').join('\n'))&&
        !confirm('来源限制将立即对所有管理会话生效。确认当前出口 IP 和代理设置正确？'))return false;
     if(!cloud){
@@ -416,7 +416,9 @@ function securityPage(){
  const ips=(k,t,hint)=>`<label class="field">${t}<textarea name="${k}" rows="3" maxlength="4096" spellcheck="false" placeholder="${hint}">${esc(c[k].split(',').join('\n'))}</textarea></label>`;
  const start='<form id="securityForm">'+captchaOptions(c);
  if(!owner())return start+'<section class="panel"><p>当前累计失败 '+c.ban_after+' 次后封禁。封禁、密钥和管理来源限制由 Owner 管理。</p>'+formEnd('保存登录验证设置')+'</section></form>';
- return start+'<section class="panel">'+
+ return start+`<section class="panel">${panelHead('登录会话','有效期只影响新登录。强制登出会立即撤销本团队全部面板会话，包括当前账号，节点配对不受影响。')}
+ <div class="form-grid">${field('ttl','单次登录有效期（小时）',state.security.ttl||12,'type="number" required min="1" max="720" step="1"')}
+ <div class="actions">${btn('revoke-all','强制登出所有用户','','danger')}</div></div></section>`+'<section class="panel">'+
  panelHead('登录失败保护','按来源 IP 累计，登录成功后清零。共用出口 IP 的用户共用次数。')+
  '<div class="form-grid">'+limit('ban_after','累计失败几次立即封禁',2,50)+
  limit('window_minutes','统计最近多少分钟',1,1440)+limit('ban_minutes','封禁时长（分钟）',1,10080)+'</div>'+
@@ -666,6 +668,7 @@ const defaults = {
   events:'流量排行',monitor:'流量趋势'
 };
 const icons={
+ mappings:'M3 7h17l-4-4m4 4-4 4M21 17H4l4 4m-4-4 4-4',
  quality:'M2 12h5l3-7 4 14 3-7h5',
  home:'M3 3h7v9H3zM14 3h7v5h-7zM3 16h7v5H3zM14 12h7v9h-7z',
  nodes:'M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1',
@@ -684,7 +687,7 @@ const icons={
  edit:'M4 16 17 3l4 4-13 13-5 1zM14 6l4 4',check:'M4 12l5 5L20 6'
 };
 const icon=k=>`<svg aria-hidden="true" class="icon" viewBox="0 0 24 24"><path d="${icons[k]||icons.settings}"/></svg>`;
-const label=k=>k==='quality'?'连接质量':state.labels?.[k]||defaults[k]||k;
+const label=k=>k==='mappings'?'端口映射':k==='quality'?'连接质量':state.labels?.[k]||defaults[k]||k;
 const L=k=>esc(label(k));
 const canEdit=()=>state.me?.role!=='viewer';
 const admin=()=>['owner','admin'].includes(state.me?.role);
@@ -835,7 +838,7 @@ function plot(samples,rate=false){
   if(!samples.some(s=>s[rx]!=null)) return empty('等待节点首次上报流量');
   const max=Math.max(1,...samples.map(s=>Math.max(s[rx],s[tx])));
   const fmtY=n=>rate?fmt(n).replace('B','b')+'/s':fmt(n);
-  const stamp=s=>new Date(rate?s.sampled_at:s.hour+':00:00Z').toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false});
+  const stamp=s=>new Date(rate?s.sampled_at:s.hour.length===13?s.hour+':00:00Z':s.hour).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false});
   const w=650,step=w/samples.length;
   const series=rate?[rx,tx].map((k,i)=>`<polyline fill="none" stroke="${i?'var(--green)':'var(--blue)'}" stroke-width="2" points="${samples.map((s,j)=>`${78+(j+.5)*step},${188-s[k]*166/max}`).join(' ')}"/>`).join(''):
   samples.map((s,j)=>[rx,tx].map((k,i)=>`<rect x="${78+(j+.15+i*.37)*step}" width="${step*.31}" rx="3" height="${s[k]*166/max}" y="${188-s[k]*166/max}" fill="${i?'var(--green)':'var(--blue)'}"><title>${stamp(s)} · ${fmtY(s[k])}</title></rect>`).join('')).join('');
@@ -984,7 +987,7 @@ function nodeDetail(m,tab){
  const groups=state.usage.filter(u=>u.machine_id===m.id&&u.network_id);
  const menu=[['',label('traffic')],['connections','连接质量'],['details',label('details')],['activity',label('activity')]];
  if(canEdit())menu.push(['other','其他']);
- return crumb(['nodes',label('nodes')],[base,m.name])+head(m.name,m.notes,canEdit()?btn('node','编辑',m.id,'secondary','edit')+btn('install-link',m.agent_status==='unpaired'?label('install'):'升级 / 重装',m.id,'','packages'):'')+
+ return crumb(['nodes',label('nodes')],[base,m.name])+head(m.name,m.notes,canEdit()?link('mappings/node/'+m.id,'端口映射','btn secondary')+btn('node','编辑',m.id,'secondary','edit')+btn('install-link',m.agent_status==='unpaired'?label('install'):'升级 / 重装',m.id,'','packages'):'')+
  tabs(base,menu,tab)+
  (tab==='connections'?deviceLinks(m):tab==='other'&&canEdit()?`<section class="panel node-other">
  ${panelHead('卸载节点','移除主机上的节点程序和数据，保留面板记录与统计。',btn('uninstall-link','卸载节点',m.id,'danger'))}
@@ -1051,9 +1054,9 @@ function networkDetail(n,tab){
    body=panelHead(label('topology'),'实线表示直连，虚线表示中继。图中只连线已纳管的节点。')+
     (topo?.instances.length?topologySvg(topo)+topo.instances.map(i=>`<div class="item"><b>${esc(i.instance_name)}</b><p>${(i.peers||[]).map(p=>esc(p.hostname||p.peer_id)+' · '+esc(p.mode)).join('　')||'暂无 Peer'}</p></div>`).join(''):empty('等待实例接入'));
  }else{
-   body=panelHead('已绑定节点',n.description,canEdit()?'<div class="actions">'+(n.cidr?link(base+'/batch','批量加入','btn secondary'):'')+btn('bind',label('bind'),n.id,'','plus')+'</div>':'')+netRate(n.id)+
+   body=panelHead('已绑定节点',n.description,canEdit()?'<div class="actions">'+link('mappings/network/'+n.id,'端口映射','btn secondary')+(n.cidr?link(base+'/batch','批量加入','btn secondary'):'')+btn('bind',label('bind'),n.id,'','plus')+'</div>':'')+netRate(n.id)+
    table(['节点 / 实例','虚拟地址','运行状态','配置版本','操作'],items.map(i=>[
-    link('nodes/'+i.machine_id,machine(i.machine_id)?.name)+`<small>${esc(i.instance_name)}</small>`,esc(i.virtual_ipv4||'—'),
+    link(base+'/instance/'+i.id,machine(i.machine_id)?.name)+`<small>${esc(i.instance_name)}</small>`,esc(i.virtual_ipv4||'—'),
     badge(machine(i.machine_id)?.agent_status==='online'?i.observed_state:machine(i.machine_id)?.agent_status),
     (i.config_version?'v'+i.config_version:'待配置')+'<small>'+ (state.control?.overridden?.includes(i.id)?'已覆盖':'')+'</small>'+(health().nodes[i.id]?.deployment?badge(health().nodes[i.id].deployment):''),
     `<div class="actions">${link(base+'/instance/'+i.id,label('config'),'btn soft small')+link(base+'/instance/'+i.id+'/traffic','监控','btn secondary small')+(canEdit()?btn('unbind','解绑',i.id,'danger small'):'')}</div>` ]),'还没有绑定节点');
@@ -1075,14 +1078,14 @@ function instancePage(n,i,tab){
 const storageSections=[
  ['清理计划',{interval_minutes:'执行间隔（分钟）',database_mb:'数据库上限（MiB）',cleanup_percent:'提前清理阈值（%）'}],
  ['采样与连接质量',{traffic_days:'流量保留天数',traffic_rows:'流量最大条数',quality_hours:'直连率趋势保留时长（小时）',peer_days:'对端快照保留天数（0 不按天删除）'}],
- ['历史记录',{audit_days:'审计保留天数',audit_rows:'审计最大条数',command_days:'已完成命令保留天数',command_rows:'已完成命令最大条数',revisions:'每个实例的配置版本数（含当前）'}],
+ ['历史记录',{map_days:'映射访问日志与采样保留天数',map_rows:'映射日志与采样各自最大条数',audit_days:'审计保留天数',audit_rows:'审计最大条数',command_days:'已完成命令保留天数',command_rows:'已完成命令最大条数',revisions:'每个实例的配置版本数（含当前）'}],
  ['安装包与日志',{upload_mb:'上传包上限（MiB）',package_keep:'每种架构保留包数',managed_mb:'GitHub 缓存上限（MiB）',panel_log_mb:'面板单份日志轮换阈值（MiB）',log_mb:'节点 Core 日志清理阈值（MiB，0 关闭）'}],
  ['备份',{backup_keep:'备份保留份数',backup_mb:'备份总量（MiB，0 不限）'}]
 ];
 function storagePage(){
  const s=state.storage,c=s.settings,r=s.last||{},counts=s.row_counts||{};
  const bar=(t,used,max)=>`<div class="item"><div class="row"><b>${t}</b><span class="${max&&used>max?'hot':''}">${fmt(used)} / ${max?fmt(max):'不限'}</span></div>${max?`<progress value="${Math.min(used,max)}" max="${max}"></progress>`:''}</div>`;
- const names=[['流量采样','traffic_samples','traffic'],['直连率采样','link_history','quality'],['对端快照','peer_snapshots','peers'],['历史及当前配置','configs','configs'],['已完成命令','commands','command'],['审计记录','audit_events','audit']];
+ const names=[['流量采样','traffic_samples','traffic'],['直连率采样','link_history','quality'],['对端快照','peer_snapshots','peers'],['历史及当前配置','configs','configs'],['已完成命令','commands','command'],['审计记录','audit_events','audit'],['映射日志和采样','mapping','mapping']];
  const last=r.time?date(r.time)+(r.trigger==='manual'?' · 手动':r.trigger==='auto'?' · 自动':''):'尚未执行';
  const pct=s.database_limit_bytes?100*s.used_bytes/s.database_limit_bytes:0;
  return `<div class="split"><section class="panel">${panelHead('空间使用',`磁盘可用 ${fmt(s.database_volume_free_bytes)} · 内置包 ${fmt(s.bundle_bytes)}`,btn('refresh','刷新','','secondary small'))}
@@ -1156,12 +1159,12 @@ function settingsPage(tab){
 }
 
 
-const routes=['home','nodes','networks','quality','traffic','settings'];
+const routes=['home','nodes','networks','mappings','quality','traffic','settings'];
 let seq=0, dirty=false, lastHash='', poll;
 function render(){
  const [section,id,tab='',iid,sub='']=state.path;
  const m=machine(id),n=network(id),i=state.instances.find(x=>x.bound&&x.id===iid&&x.network_id===id);
- const page=section==='nodes'?(m?nodeDetail(m,tab):nodeList()):
+ const page=section==='mappings'?mappingPage(id,tab):section==='nodes'?(m?nodeDetail(m,tab):nodeList()):
    section==='networks'?(id==='topology'?topologyPage():n?(i&&tab==='instance'?instancePage(n,i,sub):networkDetail(n,tab)):networksPage()):
    section==='quality'?qualityPage(id,tab):section==='traffic'?trafficPage():section==='settings'?settingsPage(id):dashboard();
  document.title=label(section)+' · '+label('brand');
@@ -1179,7 +1182,9 @@ async function reload(silent=false){
  if(!routes.includes(path[0]))path[0]='home';
  const [section,id,tab,iid,sub]=path;
  const requests={machines:'/api/machines',networks:'/api/networks',instances:'/api/instances',usage:'/api/usage'};
- if(section==='home'){requests.trend='/api/trend';requests.design='/api/network-design'}
+ if(silent&&section==='mappings'&&$('[name=mapPick]:checked')){schedule();return}
+ if(section==='mappings')requests.mappings='/api/mappings'+(id==='detail'&&tab&&admin()?'?id='+encodeURIComponent(tab):'');
+ if(section==='home'){requests.mappings='/api/mappings?summary=1';requests.trend='/api/trend';requests.design='/api/network-design'}
  if(['home','nodes','networks','quality'].includes(section))requests.quality='/api/quality';
  if(section==='networks'&&id&&id!=='topology'&&canEdit()&&!['lans','links','topology'].includes(tab))requests.control='/api/networks/'+encodeURIComponent(id)+'/control'+(tab==='instance'&&iid?'?instance='+encodeURIComponent(iid):'');
  if(section==='nodes'&&tab==='activity')requests.commands='/api/machines/'+encodeURIComponent(id)+'/commands';
@@ -1237,7 +1242,7 @@ function logout(){
  seq++;clearTimeout(poll);closeModal();dirty=false;
  localStorage.removeItem('etcc_token');
  Object.assign(state,{me:null,token:'',security:null,control:null,quality:null,setup:false,runtime:null,packages:[],usage:[],instances:[],machines:[],networks:[]});
- history.replaceState(null,'',location.pathname);authView();
+ state.mappings=null;state.users=[];history.replaceState(null,'',location.pathname);authView();
 }
 function handleError(err){
  if(err.status===401&&state.me&&err.message!=='当前密码不正确'){logout()}
@@ -1327,6 +1332,7 @@ async function installLink(id){
  <details><summary>仅复制 Linux 安装链接</summary><pre>${esc(r.install_url)}</pre>${btn('copy','复制链接')}</details>`);
 }
 document.addEventListener('input',e=>{
+ if(state.path?.[0]==='mappings'&&mapInput(e.target))return;
  if(updateOperations(e.target))return;
  if(e.target.id==='find'||e.target.id==='statusFilter'){
    filterCards();
@@ -1361,6 +1367,7 @@ document.addEventListener('click',async e=>{
  const {action:a,id}=b.dataset;
  b.disabled=true;
  try{
+   if(a.startsWith('map-'))return await mappingAction(a.slice(4),id);
    if(a.startsWith('op-'))return await operations(a,id,b);
    if(a==='add-client'||a==='preview-source')return await previewSource(b.form,a==='add-client');
    if(a==='add-entry'||a==='remove-entry'){
@@ -1382,6 +1389,10 @@ document.addEventListener('click',async e=>{
       localStorage.setItem('et_theme',document.documentElement.dataset.theme);b.outerHTML=themeButton();return;
    }
    if(a==='captcha'){await loadChallenge(b.closest('form'),true);return}
+   if(a==='revoke-all'){
+     if(!confirm('立即登出所有用户（包括当前账号）？未保存的更改将丢失。'))return;
+     await send('system/security/logout-all',{confirm:true});logout();toast('所有用户已登出');return;
+   }
    if(a==='unblock'){
      if(dirty){toast('请先保存登录安全设置',true);return}
      if(!confirm('确认解除 '+id+' 的登录封禁？'))return;
@@ -1505,6 +1516,7 @@ document.addEventListener('submit',async e=>{
  f.dataset.sending='1';if(submit)submit.disabled=true;
  try{
    switch(f.id){
+     case 'mapSettings':case 'mapForm':return await mapSubmit(f,fd,v);
      case 'authForm':{
        if(f.cloud){
          if(!f.cloudToken){$('#authMessage',f).textContent='请先完成 Cloudflare 验证';return}
@@ -1618,6 +1630,12 @@ document.addEventListener('submit',async e=>{
    }else handleError(error);
  }finally{delete f.dataset.sending;if(submit)submit.disabled=!!(f.blocked||f.waitCloud)}
 });
+// Idle settings tabs also notice session expiry or an Owner's revocation.
+if(typeof setInterval==='function')setInterval(async()=>{
+ const token=state.token;
+ if(!token||!state.me||document.hidden)return;
+ try{await api('/api/me')}catch(e){if(e.status===401&&token===state.token)handleError(e)}
+},30000);
 (async()=>{
  try{
    const setup=await api('/api/setup-status');state.panelVersion=setup.version||'';state.labels=setup.labels||{};state.setup=!setup.initialized;setLogo(setup.logo_version);

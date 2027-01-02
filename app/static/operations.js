@@ -28,6 +28,11 @@ function outdated(m){
 function attention(){
  const list=[],items=Object.values(health().nodes);
  const add=(level,title,note,to,key=title)=>list.push({level,title,note,to,key});
+ for(const rule of state.mappings?.rules||[]){
+   if(!rule.enabled||!rule.bound||!state.mappings.nodes?.[rule.machine_id]?.settings.enabled)continue;
+   const r=rule.report||{};
+   if(r.state==='quota'||r.state==='error'||r.last_error)add(1,rule.name+' · '+(r.state==='quota'?'映射配额耗尽':'映射异常'),r.error||r.last_error||'查看规则状态','mappings/detail/'+rule.id,'mapping-'+rule.id);
+ }
  for(const m of state.machines){
    const to='nodes/'+m.id, instances=items.filter(i=>i.machine_id===m.id);
    if(m.agent_status==='offline'&&Date.now()-Date.parse(m.last_seen_at)>86400000)
