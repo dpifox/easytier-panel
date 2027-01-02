@@ -9,9 +9,9 @@ import zipfile
 
 RUNTIME = (
     "app/access.py", "app/server.py", "app/policy.py", "app/networks.py",
-    "app/control.py", "app/quality.py", "app/login_security.py", "app/transport.py",
+    "app/portmap.py", "app/control.py", "app/quality.py", "app/login_security.py", "app/transport.py",
     "app/easytier_runtime.py", "app/static/index.html", "app/static/app.js",
-    "app/static/operations.js", "app/static/qr.js", "app/static/style.css", "app/static/logo.svg",
+    "app/static/operations.js", "app/static/portmap.js", "app/static/qr.js", "app/static/style.css", "app/static/logo.svg",
     "agent/agent.py", "agent/windows.py", "agent/ws.zip", "scripts/panel-common.sh",
     "scripts/panel.py", "scripts/panel_service.py", "scripts/release_payload.py",
     "scripts/upgrade.sh", "scripts/backup-db.py", "scripts/node.py", "scripts/install-windows.ps1",
