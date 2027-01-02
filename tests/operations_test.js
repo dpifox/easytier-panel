@@ -11,7 +11,7 @@ const ctx=vm.createContext({
  console
 });
 const run=s=>vm.runInContext(s,ctx);
-for(const file of ['qr','operations','portmap'])run(read(file));
+for(const file of ['qr','operations','portmap','diagnostics'])run(read(file));
 const src=read('app');
 run(src.slice(0,src.lastIndexOf('(async()=>{')));
 const state=run('state');

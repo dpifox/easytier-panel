@@ -106,6 +106,12 @@ def exercise(old, out, directory, ext):
             iid = api("/api/networks/"+network+"/instances",dict(machine_id=machine))["id"]
             path = "/api/instances/"+iid+"/config"
             toml = api(path)["toml"]
+            before_mapping=None
+            if previous=='1.2.0':
+                api('/agent/v1/heartbeat',dict(agent_version=previous,mapping_v1=True,mapping=dict(interfaces=[],rules=[])),agent=agent)
+                rule=dict(iid=iid,name='Preserve rule',kind='external',target='service.example.com',dest=443,port=8888,enabled=False)
+                before_mapping=api('/api/mappings',dict(op='save',machine_id=machine,revision=0,rules=[rule]))['ids'][0]
+                api('/api/users',dict(username='observer',role='viewer',password=password))
             old_pid = pid()
             config = (folder/"data/config.env").read_bytes()
             assert tag in run(upgrade,"--check","--dir",folder)
@@ -128,7 +134,14 @@ def exercise(old, out, directory, ext):
             assert legacy["status"]=="ok" and "mapping" not in legacy
             assert storage["map_days"]==7 and storage["map_rows"]==20000
             assert b"mappingPage" in api("/static/portmap.js")
-            assert api("/api/mappings")["rules"]==[]
+            rules=api("/api/mappings")["rules"]
+            if before_mapping:
+                assert rules[0]['id']==before_mapping and not rules[0]['enabled']
+                assert any(u['role']=='viewer' and u['email']=='observer' for u in api('/api/users'))
+            else:assert not rules
+            assert b'dgPage' in api('/static/diagnostics.js')
+            assert api('/api/diagnostics?view=node&a='+iid)['series']==[]
+            assert storage['path_days']==7 and storage['event_days']==30
             heartbeat=dict(agent_version=tag[1:],mapping_v1=True,mapping=dict(interfaces=[],rules=[]))
             assert not api("/agent/v1/heartbeat",heartbeat,agent=agent)["mapping"]["enabled"]
             assert not api("/api/mappings")["nodes"][machine]["settings"]["public"]

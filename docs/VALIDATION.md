@@ -1,15 +1,16 @@
-# easytier-panel v1.2.0 验证范围
+# easytier-panel v1.3.0 验证范围
 
 在 Linux x86_64 使用临时目录、临时数据库和本机回环地址运行。以下命令从包根目录执行。尖括号部分指向本机解压出的文件或目录，运行时请替换成实际路径。
 
 | 入口 | 覆盖内容 |
 |---|---|
 | `bash scripts/test.sh` | 原有安装、升级、身份与角色、通信、实例、配置、监控、互通及脚本测试。新增控制 API 及前端回归。 |
-| `python3 tests/online_release_test.py <v1.1.1解压目录> <附件目录>` | 只替换临时测试脚本的下载函数。新装、旧版内置升级脚本和新版升级入口，核对旧登录会话、品牌、配对凭据、IP、TOML、备份完整性、错误摘要和同版跳过。 |
+| `python3 tests/online_release_test.py <v1.2.0解压目录> <附件目录>` | 只替换临时测试脚本的下载函数。新装、旧版内置升级脚本和新版升级入口，核对旧登录会话、品牌、配对凭据、IP、TOML、备份完整性、错误摘要和同版跳过。 |
 | `python3 scripts/check-release.py <附件目录>` | 对照 SHA256SUMS，验证压缩包、版本、内外脚本及三种架构的节点包。正式发布后追加 `--latest` 检查实际 GitHub 元数据和两条一键链接。 |
 | `python3 tests/verification_test.py` | 登录策略、权限、密钥保留和清除、临时封禁、域名与操作、令牌复用和服务异常。使用模拟 Siteverify 响应，未使用真实站点密钥。 |
 | `python3 tests/mapping_test.py` | 本机 TCP、UDP、Linux 回环网卡绑定、来源限制、并发与限速、月配额、权限、过期停用、事件去重及存储清理。TUN 信息使用模拟值。 |
 | `python3 tests/session_team_test.py` | 四种团队角色、添加成员、权限、修改显示名称、登录时长、重启持久化和全员登出。 |
+| `python3 tests/diagnostics_test.py` | 真实 HTTP 与 SQLite，模拟定向拓扑、丢包、延迟、切换及 ICMP 回包。核对角色授权、队列、压缩历史、容量压力、行数和日期清理、临时备份与节点日志。 |
 | `python3 tests/retention_test.py` | 自动与手动清理、关闭自动清理、快照与趋势、历史版本、任务、备份、安装包、日志轮换和 SQLite 完整性。 |
 | `python3 tests/control_test.py` | 连接去重、历史采样、模板及独立默认值、冲突、ACL、密钥、历史恢复、Portal 地址保留与一次性回执、Viewer 限制。Node.js 运行页面代码并连接测试 HTTP 服务，覆盖两套主题、排名筛选、二维码编码和批量加入。 |
 | `python3 tests/upgrade_from_107.py <原版解压目录>` | 用 v1.0.7 原安装器创建测试实例，原地升级并复查登录、网络及节点 ID、静态地址、原始 TOML、备份、SQLite 完整性及外键。 |
@@ -17,9 +18,11 @@
 | `python3 tests/live_portal.py <core> <cli>` | 本机面板、Agent 与 2.6.4 Core/CLI 真实启动，验证 ACL 和 Portal 配置下发、读取结果及命令历史脱敏。 |
 | `ET_TEST_CORE=<core> ET_TEST_CLI=<cli> python3 tests/control_test.py` | 额外启动真实 Core，使用 CLI 确认 ACL 端口以及 WireGuard 配置可读取。 |
 
-正式发布时建议另在回环 HTTPS 测试服务中运行两份未改写的在线脚本，检查下载重定向、终端输入及无终端版本检查。线上 v1.2.0 附件需在正式发布后复核，步骤见[发布说明](RELEASE.md)。安装测试还覆盖新版文件缺失或节点包损坏时旧进程继续服务。
+正式发布时建议另在回环 HTTPS 测试服务中运行两份未改写的在线脚本，检查下载重定向、终端输入及无终端版本检查。线上 v1.3.0 附件需在正式发布后复核，步骤见[发布说明](RELEASE.md)。安装测试还覆盖新版文件缺失或节点包损坏时旧进程继续服务。
 
-另含可选 Playwright 测试，安装相应浏览器与 Node.js Playwright 后使用 `ET_TEST_BROWSER=1 python3 tests/control_test.py`。本次未在可用的真实浏览器中完成点击与移动端视觉检查。前端回归使用模拟 DOM 和组件回调，检查验证码过期、重新验证、首页「更多 →」和全部存储字段。Windows 任务与系统服务部分使用测试替身，未在真实 Windows、ARM 或生产主机运行。2.7 测试用的是配置和 JSON 回包样例。没有实测跨主机 TUN 流量、ACL 数据包放行和拦截、手机扫码或 WireGuard 握手。
+本版使用 Playwright 和无头 Chromium 138 在桌面与 390 像素宽视口测试。可用 ET_TEST_BROWSER=1 及 CHROMIUM_PATH 指向本地浏览器，分别运行 tests/control_test.py 和 tests/diagnostics_test.py。覆盖排名、配置、ACL、密钥、批量入网、Portal、诊断趋势回看、矩阵、链路换向和阈值保存。未在真实移动端或 Windows、ARM 设备运行。主动检测使用受控的 ping 命令回包。没有实测跨设备 TUN、外网通信、生产代理或真实 Cloudflare 站点验证。
+
+下列旧版记录保留原验收范围，以文首表格和本版说明为准。
 
 # easytier-panel v1.0.7 验证范围
 
@@ -121,4 +124,4 @@ python3 tests/tls_transport_test.py  # 需要 OpenSSL 命令
 
 ## 验证边界
 
-未在用户服务器部署。没有实测真实 Docker 容器退役、系统级 systemd 登记、整机重启和清除、虚拟网卡、跨机网络转发和公网证书申请。未实测 Windows 任务、PowerShell、驱动或下载真实 Windows ZIP。未运行 ARM 二进制或进行浏览器视觉验收。升级前应单独保留可恢复的旧安装目录备份，在隔离主机验收上述涉及宿主机的操作。
+未在用户服务器部署。没有实测真实 Docker 容器退役、系统级 systemd 登记、整机重启和清除、虚拟网卡、跨机网络转发和公网证书申请。未实测 Windows 任务、PowerShell、驱动或下载真实 Windows ZIP。未运行 ARM 二进制或在实际手机上验收。升级前应单独保留可恢复的旧安装目录备份，在隔离主机验收上述涉及宿主机的操作。

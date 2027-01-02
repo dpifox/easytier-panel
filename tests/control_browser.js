@@ -85,7 +85,7 @@ const {TEST_BASE:base,TEST_TOKEN:token,TEST_NET:n,TEST_INSTANCE:i,TEST_MACHINE:m
    await page.locator('dialog [data-action=close]').first().click();
    await goto(net+'/keys','#netSecret');
    assert.equal(await page.inputValue('#netSecret'),'');
-   await click('secret');assert((await page.inputValue('#netSecret')).length>=20);
+   await click('secret');await page.waitForFunction(()=>document.querySelector('#netSecret').value.length>=20);
    await click('secret');assert.equal(await page.inputValue('#netSecret'),'');
    await click('rotate');await page.waitForSelector('#ackRisk');
    await page.locator('dialog [data-action=close]').first().click();
