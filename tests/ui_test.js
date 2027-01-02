@@ -1,6 +1,6 @@
 /* Execute the production renderer against the live integration-test API in Node. */
 const fs = require("node:fs"), vm = require("node:vm"), assert = require('node:assert/strict');
-const source=fs.readFileSync(__dirname+'/../app/static/operations.js','utf8')+'\n'+fs.readFileSync(__dirname+'/../app/static/app.js','utf8');
+const source=fs.readFileSync(__dirname+'/../app/static/portmap.js','utf8')+'\n'+fs.readFileSync(__dirname+'/../app/static/operations.js','utf8')+'\n'+fs.readFileSync(__dirname+'/../app/static/app.js','utf8');
 const events={};
 const app={innerHTML:''}, root={dataset:{}};
 const context = {

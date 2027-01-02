@@ -23,7 +23,8 @@ def exercise(base, s):
     route = "system/storage"
     legacy = req(route)
     assert legacy["settings"]["quality_hours"]==24 and legacy["settings"]["peer_days"]==0
-    for key, value in dict(quality_hours=25,peer_days=-1,panel_log_mb=0,revisions=False).items():
+    assert legacy["settings"]["map_days"]==7 and legacy["settings"]["map_rows"]==20000
+    for key, value in dict(map_days=0,map_rows=99,quality_hours=25,peer_days=-1,panel_log_mb=0,revisions=False).items():
         req(route,{key:value},"PUT",400)
     cfg = dict(auto=False,quality_hours=1,peer_days=1,panel_log_mb=1,backup_keep=1,
                package_keep=1,revisions=1,command_days=1)

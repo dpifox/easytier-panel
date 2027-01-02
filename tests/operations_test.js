@@ -11,7 +11,7 @@ const ctx=vm.createContext({
  console
 });
 const run=s=>vm.runInContext(s,ctx);
-for(const file of ['qr','operations'])run(read(file));
+for(const file of ['qr','operations','portmap'])run(read(file));
 const src=read('app');
 run(src.slice(0,src.lastIndexOf('(async()=>{')));
 const state=run('state');
@@ -54,6 +54,28 @@ async function page(hash,needle){
    await page('nodes/'+m+'/connections','本机 NAT');
    await page('nodes/'+m+'/details','上报来源 IP');
    await page(net,'批量加入');
+   assert(app.innerHTML.includes('href="#'+inst+'"'));
+   assert(!app.innerHTML.includes('href="#nodes/'+m+'"'));
+   await page('mappings','端口映射');
+   await page('mappings/node/'+m,'新增映射');
+   await page('mappings/network/'+n,'批量添加');
+   const mockRule={id:'mapping1',name:'demo <test>',proto:'both',count:2,iid:i,network:n,machine_id:m,
+        enabled:true,bound:true,scope:'both',ip:'10.17.0.1',port:8443,bind:'192.168.1.1',outer:443,
+        kind:'external',target:'service.example.com',dest:8443,report:{revision:1,state:'running',active:2,last_seen:10,up:88}};
+   state.mappings={nodes:{[m]:{revision:1,settings:{enabled:true},interfaces:[]}},rules:[mockRule],
+       samples:[{stamp:600,up:3,down:6},{stamp:300,up:1,down:2}]};
+   assert.match(run('mapRows()'),/demo &lt;test&gt;/);
+   assert.match(run('mapRows()'),/8443–8444/);
+   const mf=run('mapFilters');
+   mf.q='no-match';assert(!run('mapRows()').includes('8443–8444'));
+   mf.q='service.example.com';mf.scope='exposed';mf.proto='udp';
+   assert(run('mapRows()').includes('8443–8444'));
+   const detail=run("mappingPage('detail','mapping1')");
+   assert(!/undefined|Invalid Date|NaN|<test>/.test(detail));
+   assert(detail.includes('流量趋势')&&detail.includes('实时连接'));
+   await page('settings/security','强制登出所有用户');
+   await page('settings/users','添加成员');
+   await page('settings/storage','映射日志和采样');
    await page(net+'/acl','仅允许内网');
    await page(net+'/profile','1310');
    await page(net+'/keys','重新生成');
@@ -75,5 +97,5 @@ async function page(hash,needle){
  assert.equal(plan.jobs[1].ip,'10.17.0.6');
  await run('joinBatch()');assert(plan.jobs.every(job=>job.done));
  assert.equal((await run("api('/api/instances')")).length,5);
- console.log('PRODUCTION UI RENDERERS: 28 routes, data filters, QR encoding, virtual address preview and live batch submissions passed');
+ console.log('PRODUCTION UI RENDERERS: mapping, session, users, storage, routes, data filters, QR encoding, virtual address preview and live batch submissions passed');
 })().catch(e=>{console.error(e);process.exitCode=1});

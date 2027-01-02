@@ -137,7 +137,7 @@ with tempfile.TemporaryDirectory() as tmp:
         else:
             shutil.copy2(ROOT/name,broken/name)
     orig_pid=(folder/"data/panel.lock").read_text()
-    for name in ("app/quality.py","app/static/qr.js","app/static/operations.js"):
+    for name in ("app/portmap.py","app/static/portmap.js","app/quality.py","app/static/qr.js","app/static/operations.js"):
         (broken/name).unlink()
         run(broken/"scripts/upgrade.sh","--dir",folder,ok=False)
         shutil.copy2(ROOT/name,broken/name)

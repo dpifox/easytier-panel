@@ -124,7 +124,14 @@ def exercise(old, out, directory, ext):
             assert security["captcha_mode"]=="auto" and security["captcha_provider"]=="local"
             assert (storage["backup_keep"],storage["audit_days"],storage["quality_hours"],storage["peer_days"])==(4,45,24,0)
             assert api("/api/me")["role"]=="owner"  # Original session is still valid.
-            assert api("/agent/v1/heartbeat",dict(agent_version=previous),agent=agent)["status"]=="ok"
+            legacy=api("/agent/v1/heartbeat",dict(agent_version=previous),agent=agent)
+            assert legacy["status"]=="ok" and "mapping" not in legacy
+            assert storage["map_days"]==7 and storage["map_rows"]==20000
+            assert b"mappingPage" in api("/static/portmap.js")
+            assert api("/api/mappings")["rules"]==[]
+            heartbeat=dict(agent_version=tag[1:],mapping_v1=True,mapping=dict(interfaces=[],rules=[]))
+            assert not api("/agent/v1/heartbeat",heartbeat,agent=agent)["mapping"]["enabled"]
+            assert not api("/api/mappings")["nodes"][machine]["settings"]["public"]
             assert api("/api/auth/login",login)["token"]
             assert api("/api/setup-status")["labels"]["brand"]=="Test brand"
             assert api("/api/machines")[0]["id"]==machine and api("/api/networks")[0]["id"]==network
@@ -142,9 +149,10 @@ def exercise(old, out, directory, ext):
                     assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
                     assert not db.execute("PRAGMA foreign_key_check").fetchall()
                 db.close()
-            api("/api/system/security",dict(captcha_mode="always"),"PUT")
+            api("/api/system/security",dict(captcha_mode="always",ttl=3),"PUT")
             run(folder/"stop.sh")
             run(folder/"start.sh")
+            assert api("/api/system/security")["ttl"]==3
             assert api("/api/auth/challenge")["captcha"]["image"].startswith("data:image/png;")
             api("/api/system/security",dict(captcha_mode="off"),"PUT")
             assert api("/api/auth/challenge")["captcha"] is None
