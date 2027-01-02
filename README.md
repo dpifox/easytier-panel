@@ -2,7 +2,7 @@
 
 在一个面板里管理 Linux 和 Windows 节点、分配虚拟 IP、下发配置和查看 EasyTier 网络流量。面板在 Linux 上原生运行，使用 SQLite 存储数据，默认由 systemd 管理。
 
-[安装面板](#安装面板) · [升级面板](#升级面板) · [v1.1.0 新功能与兼容说明](docs/UPGRADE-v1.1.0.md) · [完整手册](docs/MANUAL.md) · [更新记录](CHANGELOG.md)
+[安装面板](#安装面板) · [升级面板](#升级面板) · [完整手册](docs/MANUAL.md) · [更新记录](CHANGELOG.md)
 
 ![easytier-panel 面板截图](img/首页.png)
 
